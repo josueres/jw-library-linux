@@ -1,0 +1,2 @@
+fc14d129e6c8944b2f0bfe92740ca114ddfd4c6c4b513703fb7eff6b050fcfc8  wine-11.23-staging-amd64-wow64.tar.xz
+ff74eb4cbfedf13968cb04545b4626bbcd1c05bf976f7dbaa625cb5143ef44b7  cpython-3.13.18+20261215-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz

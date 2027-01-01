@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=JW Library (unofficial launcher)
+Exec=AppRun %F
+Icon=jw-library-linux
+Categories=Education;
+Terminal=false

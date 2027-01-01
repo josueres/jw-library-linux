@@ -6,7 +6,7 @@
 Without PACKAGE, the app is downloaded from Microsoft's servers (see download.py). PACKAGE can be a .msixbundle, a
 .msix, or an already extracted folder containing jw-library.exe. Nothing from the app is part of this repository.
 """
-import argparse, glob, io, os, shutil, subprocess, sys, urllib.parse, urllib.request, zipfile
+import argparse, glob, io, os, shutil, subprocess, sys, tarfile, urllib.parse, urllib.request, zipfile
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
@@ -19,13 +19,21 @@ DESKTOP = 'chrome-tauri.localhost__-Default.desktop'               # must match 
 DATA_HOME = os.environ.get('XDG_DATA_HOME') or os.path.expanduser('~/.local/share')
 
 
+APPIMAGE = os.environ.get('APPIMAGE')             # set when running as an AppImage
+PREBUILT = os.path.join(HERE, 'hide.exe')
+CHROME = 'https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb'
+
+
 def step(text):
     print('==>', text, flush=True)
 
 
 def check():
-    missing = [n for n in ('wine', 'wineserver', 'x86_64-w64-mingw32-gcc') if not shutil.which(n)]
-    if not any(map(shutil.which, jwlib.BROWSERS)):
+    needed = ['wine', 'wineserver']
+    if not os.path.isfile(PREBUILT):
+        needed.append('x86_64-w64-mingw32-gcc')
+    missing = [n for n in needed if not shutil.which(n)]
+    if not APPIMAGE and not any(map(shutil.which, jwlib.BROWSERS)):
         missing.append('google-chrome or chromium')
     if missing:
         sys.exit('Install these first: ' + ', '.join(missing))
@@ -104,7 +112,38 @@ def setup_prefix():
         os.replace(dll, dll + '.disabled')
 
 
+def get_chrome():
+    """unpack Google's own package into our folder, for systems that have no browser we can use"""
+    if any(map(shutil.which, jwlib.BROWSERS)):
+        return
+    step('Downloading Google Chrome from Google (about 120 MB)')
+    package = os.path.join(jwlib.OWN, 'chrome.deb')
+    urllib.request.urlretrieve(CHROME, package)
+    step('Unpacking Google Chrome')
+    new = os.path.join(jwlib.OWN, 'chrome.new')
+    shutil.rmtree(new, ignore_errors=True)
+    with open(package, 'rb') as f:              # a .deb is an "ar" archive holding data.tar.*
+        if f.read(8) != b'!<arch>\n':
+            sys.exit('The Chrome download is not a Debian package.')
+        while header := f.read(60):
+            name, size = header[:16].decode().strip().rstrip('/'), int(header[48:58])
+            if name.startswith('data.tar'):
+                with tarfile.open(fileobj=io.BytesIO(f.read(size))) as tar:
+                    # only the browser itself: the rest is for installing it system-wide
+                    tar.extractall(new, filter='data',
+                                   members=(m for m in tar if m.name.removeprefix('./').startswith('opt/')))
+                break
+            f.seek(size + size % 2, 1)
+    os.remove(package)
+    shutil.rmtree(os.path.join(jwlib.OWN, 'chrome'), ignore_errors=True)
+    os.rename(new, os.path.join(jwlib.OWN, 'chrome'))
+    if not any(map(shutil.which, jwlib.BROWSERS)):
+        sys.exit('Google Chrome could not be unpacked.')
+
+
 def build_helper():
+    if os.path.isfile(PREBUILT):
+        return
     step('Building the helper that keeps the Wine window out of sight')
     subprocess.run(['x86_64-w64-mingw32-gcc', '-O2', '-mwindows', '-o', os.path.join(jwlib.OWN, 'hide.exe'),
                     os.path.join(HERE, 'hide.c')], check=True)
@@ -121,10 +160,11 @@ def menu_entry():
     apps = os.path.join(DATA_HOME, 'applications')
     os.makedirs(apps, exist_ok=True)
     with open(os.path.join(apps, DESKTOP), 'w') as f:
+        command = f'"{APPIMAGE}"' if APPIMAGE else f'python3 -I "{os.path.join(jwlib.OWN, "jwlib.py")}"'
         f.write(f'''[Desktop Entry]
 Type=Application
 Name=JW Library
-Exec=python3 -I "{os.path.join(jwlib.OWN, 'jwlib.py')}" %F
+Exec={command} %F
 Icon=jw-library-linux
 Categories=Education;
 Terminal=false
@@ -166,6 +206,8 @@ def main():
             package = download.download(fetched)
         except Exception as e:
             sys.exit(f'Download failed: {e}\nYou can also give the package yourself: python3 install.py PACKAGE')
+    if APPIMAGE:
+        get_chrome()
     install_app(options.package or package)
     if fetched:
         shutil.rmtree(fetched)
@@ -173,7 +215,10 @@ def main():
     build_helper()
     if not options.no_menu:
         menu_entry()
-    print('Done. Start "JW Library" from your menu, or run: python3 -I', os.path.join(jwlib.OWN, 'jwlib.py'))
+    with open(os.path.join(jwlib.OWN, 'installed'), 'w') as f:      # only a finished installation counts
+        f.write('ok\n')
+    print('Done. Start "JW Library" from your menu, or run:',
+          APPIMAGE or f'python3 -I {os.path.join(jwlib.OWN, "jwlib.py")}')
 
 
 if __name__ == '__main__':

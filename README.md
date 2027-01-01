@@ -54,7 +54,20 @@ A few things are handled on the Linux side: external links (`xdg-open`), new win
 
 Your system's Wine is never modified; everything lives in `~/.local/share/jw-library-linux/`.
 
-## Installation
+## Easiest way: the AppImage
+
+Download `JW-Library-Linux-x86_64.AppImage` from the [latest release](https://github.com/josueres/jw-library-linux/releases/latest), then:
+
+```bash
+chmod +x JW-Library-Linux-x86_64.AppImage
+./JW-Library-Linux-x86_64.AppImage
+```
+
+It bundles Wine and Python, so there is nothing else to install. On the first start it downloads JW Library and WebView2 from Microsoft (and Google Chrome from Google if you have no browser it can use), which takes several minutes, and adds a menu entry. **Keep the file where it is**: the menu entry points to it. It needs FUSE, as AppImages usually do.
+
+Tested on Fedora 45 only. On recent Ubuntu, security restrictions may stop the downloaded Chrome from starting; installing Chrome from its `.deb` avoids that (not tested). To build the AppImage yourself, run `appimage/build.sh`.
+
+## Installation from source
 
 ### 1. Requirements
 
@@ -133,7 +146,18 @@ Con estos scripts se puede usar **JW Library para Windows (versión 26) en Linux
 
 **Sin probar:** exportar y restaurar copias de seguridad, y otras distribuciones.
 
-### Instalación
+### La forma más fácil: el AppImage
+
+Descarga `JW-Library-Linux-x86_64.AppImage` desde la [última versión publicada](https://github.com/josueres/jw-library-linux/releases/latest) y ejecuta:
+
+```bash
+chmod +x JW-Library-Linux-x86_64.AppImage
+./JW-Library-Linux-x86_64.AppImage
+```
+
+No hay que instalar nada más. El primer arranque tarda varios minutos porque descarga la app y sus componentes. **No muevas el archivo** después: el icono del menú apunta a él. Solo está probado en Fedora.
+
+### Instalación desde el código
 
 1. Instala los requisitos (en Fedora) y Google Chrome:
    ```bash

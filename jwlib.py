@@ -21,7 +21,11 @@ WINESERVER = shutil.which('wineserver') or 'wineserver'
 WINE_DLLS = ('/usr/lib64/wine-wow64/wine/x86_64-windows', '/usr/lib64/wine/x86_64-windows',
              '/usr/lib/wine/x86_64-windows', '/usr/lib/x86_64-linux-gnu/wine/x86_64-windows',
              '/opt/wine-staging/lib64/wine/x86_64-windows', '/opt/wine-staging/lib/wine/x86_64-windows')
-BROWSERS = ('google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser')
+# a Wine that is not the distribution's (the AppImage's) keeps them next to itself
+WINE_DLLS = (os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(WINE))), 'lib/wine/x86_64-windows'),
+             *WINE_DLLS)
+BROWSERS = ('google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser',
+            os.path.join(OWN, 'chrome/opt/google/chrome/google-chrome'))      # the AppImage's own download
 
 
 def runtime_folder():
