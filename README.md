@@ -1,5 +1,7 @@
 # JW Library on Linux
 
+**[Cómo usar JW Library en Linux (en español)](#cómo-usar-jw-library-en-linux)**
+
 Run **JW Library for Windows (version 26)** on Linux: the app's interface in a native browser window, its engine running unseen under plain Wine.
 
 > **Unofficial.** This project is not affiliated with, endorsed by or supported by Watch Tower Bible and Tract Society of Pennsylvania. "JW Library" is their app. **This repository contains none of it**: the installer downloads it from Microsoft's servers onto your own computer.
@@ -118,6 +120,36 @@ rm ~/.local/share/applications/chrome-tauri.localhost__-Default.desktop
 rm ~/.local/share/mime/packages/jw-library-linux.xml
 rm -f ~/.local/share/icons/hicolor/150x150/apps/jw-library-linux.png
 ```
+
+## Cómo usar JW Library en Linux
+
+Con estos scripts se puede usar **JW Library para Windows (versión 26) en Linux**: la interfaz se muestra en una ventana de Chrome y el resto de la app funciona oculto con Wine.
+
+> **No es un proyecto oficial** y no tiene relación con Watch Tower Bible and Tract Society of Pennsylvania. Este repositorio no incluye la app: el instalador la descarga de los servidores de Microsoft.
+
+**Probado solo en** Fedora 45 con KDE Plasma, Wine 11.23 y Google Chrome.
+
+**Funciona:** lectura, Biblia y búsqueda; audio y video (en streaming y descargados); descarga de publicaciones y videos; notas; abrir archivos `.jwpub` con doble clic.
+
+**Sin probar:** exportar y restaurar copias de seguridad, y otras distribuciones.
+
+### Instalación
+
+1. Instala los requisitos (en Fedora) y Google Chrome:
+   ```bash
+   sudo dnf install wine mingw64-gcc python3 git
+   ```
+2. Descarga e instala:
+   ```bash
+   git clone https://github.com/josueres/jw-library-linux.git
+   cd jw-library-linux
+   python3 install.py
+   ```
+3. Abre **JW Library** desde el menú de aplicaciones.
+
+Necesitas unos 4 GB libres. Para actualizar la app, vuelve a ejecutar `python3 install.py`; antes haz una copia de la carpeta de datos (ver [Updating the app](#updating-the-app)).
+
+Lee también la sección [Security](#security): mientras la app está abierta, otro programa de tu equipo podría llegar a controlarla.
 
 ## License
 
