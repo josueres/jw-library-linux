@@ -5,7 +5,7 @@ Running this starts both, and closing the window ends both. The browser uses thi
 images are fetched by the page inside Wine (over the DevTools protocol); a small shim in the browser stands in for
 Tauri and relays every command to the real one. Only the browser started here may use the proxy.
 """
-import base64, fcntl, getpass, json, os, shutil, signal, socket, struct, subprocess, sys, threading, time, urllib.parse, urllib.request, uuid
+import base64, fcntl, getpass, json, os, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time, urllib.parse, urllib.request, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -515,6 +515,93 @@ def stop_engine(engine):
         subprocess.run([WINESERVER, option], env=ENV, stderr=subprocess.DEVNULL, timeout=30)
 
 
+DEB = 'https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb'
+RPM = 'https://dl.google.com/linux/direct/google-chrome-stable_current_x86_64.rpm'
+
+
+def distro():
+    """'debian', 'fedora' or '' (anything else), from /etc/os-release"""
+    words = []
+    try:
+        with open('/etc/os-release') as f:
+            for line in f:
+                key, _, value = line.strip().partition('=')
+                if key in ('ID', 'ID_LIKE'):
+                    words += value.strip('"\'').split()
+    except OSError:
+        pass
+    if {'ubuntu', 'debian'} & set(words):
+        return 'debian'
+    return 'fedora' if {'fedora', 'rhel'} & set(words) else ''
+
+
+def browser_help(family, spanish, log):
+    """title, explanation and commands for a browser that does not start"""
+    commands = {'debian': f'wget {DEB}\nsudo apt install ./{DEB.rsplit("/", 1)[1]}',
+                'fedora': f'sudo dnf install {RPM}'}.get(family, '')
+    if spanish:
+        title = 'JW Library no se puede abrir'
+        why = ('Lo más probable es que tu sistema no permita ejecutar un navegador guardado en tu carpeta personal '
+               '(pasa en Ubuntu).' if family == 'debian' else 'El navegador se cerró al arrancar.')
+        fix = ('Instala Google Chrome con estos comandos en una terminal y vuelve a abrir JW Library:' if commands else
+               'Instala Google Chrome o Chromium desde el gestor de software de tu sistema y vuelve a abrir JW Library.')
+        rest = f'No se pierde nada ni se vuelve a descargar la app.\nDetalle del error: {log}'
+    else:
+        title = 'JW Library cannot open'
+        why = ('Most likely your system does not let a browser stored in your home folder run (Ubuntu does this).'
+               if family == 'debian' else 'The browser closed as soon as it started.')
+        fix = ('Install Google Chrome with these commands in a terminal, then open JW Library again:' if commands else
+               "Install Google Chrome or Chromium from your system's software manager, then open JW Library again.")
+        rest = f'Nothing is lost and the app is not downloaded again.\nError details: {log}'
+    return title, f'{why}\n\n{fix}', commands, rest
+
+
+def show_browser_help():
+    language = os.environ.get('LC_ALL') or os.environ.get('LC_MESSAGES') or os.environ.get('LANG') or ''
+    spanish = language.lower().startswith('es')
+    title, text, commands, rest = browser_help(distro(), spanish, os.path.join(OWN, 'browser.log'))
+    body = '\n\n'.join(part for part in (title, text, commands, rest) if part)
+    print(body, flush=True)
+    copier = next((c for c in (['wl-copy'], ['xclip', '-selection', 'clipboard'], ['xsel', '-ib'])
+                   if commands and shutil.which(c[0])), None)
+    if shutil.which('zenity'):          # the text can be selected and copied from the box
+        command = ['zenity', '--text-info', '--title=' + title, '--width=760', '--height=420']
+        if copier:
+            command += ['--ok-label=' + ('Copiar comandos' if spanish else 'Copy commands'),
+                        '--cancel-label=' + ('Cerrar' if spanish else 'Close')]
+        if subprocess.run(command, input=body, text=True).returncode == 0 and copier:
+            subprocess.run(copier, input=commands, text=True)
+    elif shutil.which('kdialog'):
+        with tempfile.NamedTemporaryFile('w', suffix='.txt') as f:
+            f.write(body)
+            f.flush()
+            subprocess.run(['kdialog', '--title', title, '--textbox', f.name, '760', '420'])
+    else:
+        notify(f'{title}. ' + (commands or text))
+
+
+def find_browser():
+    found = next(filter(None, map(shutil.which, BROWSERS)), None)
+    if not found:
+        raise RuntimeError('Google Chrome or Chromium is required')
+    return found
+
+
+def browser_starts(browser_path):
+    """a quick run without a window, to tell a browser the system will not let run"""
+    with tempfile.TemporaryDirectory() as scratch, open(os.path.join(OWN, 'browser.log'), 'w') as log:
+        try:
+            return subprocess.run([browser_path, '--headless', '--disable-gpu', '--no-first-run',
+                                   '--user-data-dir=' + scratch, '--dump-dom', 'about:blank'],
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log,
+                                  timeout=60).returncode == 0
+        except subprocess.TimeoutExpired:
+            return True                 # slow is not the same as broken
+        except OSError as e:
+            log.write(str(e))
+            return False
+
+
 def main():
     global wine, browser
     os.makedirs(OWN, mode=0o700, exist_ok=True)
@@ -532,6 +619,11 @@ def main():
         signal.signal(sig, lambda *a: sys.exit(0))
     engine = None
     try:
+        chrome = find_browser()
+        # only the copy downloaded into our folder is in doubt: find out before starting anything else
+        if chrome.startswith(OWN + os.sep) and not browser_starts(chrome):
+            show_browser_help()
+            return
         patch_ole32()
         engine = start_engine()
         wine = Wine()
@@ -539,24 +631,25 @@ def main():
         server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         server.daemon_threads = True
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        chrome = next(filter(None, map(shutil.which, BROWSERS)), None)
-        if not chrome:
-            raise RuntimeError('Google Chrome or Chromium is required')
         args = [chrome, '--user-data-dir=' + os.path.join(OWN, 'profile'), '--no-first-run',
                 '--no-default-browser-check', '--disable-background-mode', '--disable-popup-blocking', '--disable-features=Translate',
                 '--password-store=basic', f'--proxy-server=http://127.0.0.1:{server.server_address[1]}',
                 '--proxy-bypass-list=<-loopback>;127.0.0.1', f'--app={APP}/']
         if os.environ.get('JW_CHROME_DEBUG'):      # only for testing: lets local programs drive the window
             args += ['--remote-debugging-port=' + os.environ['JW_CHROME_DEBUG'], '--remote-allow-origins=*']
-        browser = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        with open(os.path.join(OWN, 'browser.log'), 'w') as log:
+            browser = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log)
+        opened = time.time()
 
         def lost():
             notify('The engine under Wine closed. Open the app again.')
             browser.terminate()
         wine.lost = lost
         print('ready', flush=True)
-        browser.wait()
+        status = browser.wait()
         wine.lost = lambda: None
+        if status and time.time() - opened < 15:      # any browser that dies on arrival
+            show_browser_help()
     except Exception as e:
         import traceback
         traceback.print_exc()

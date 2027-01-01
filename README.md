@@ -65,7 +65,14 @@ chmod +x JW-Library-Linux-x86_64.AppImage
 
 It bundles Wine and Python, so there is nothing else to install. On the first start it downloads JW Library and WebView2 from Microsoft (and Google Chrome from Google if you have no browser it can use), which takes several minutes, and adds a menu entry. **Keep the file where it is**: the menu entry points to it. It needs FUSE, as AppImages usually do.
 
-Tested on Fedora 45 only. On recent Ubuntu, security restrictions may stop the downloaded Chrome from starting; installing Chrome from its `.deb` avoids that (not tested). To build the AppImage yourself, run `appimage/build.sh`.
+**Ubuntu: install Google Chrome first.** Ubuntu does not let the Chrome downloaded into your home folder run:
+
+```bash
+wget https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+sudo apt install ./google-chrome-stable_current_amd64.deb
+```
+
+Tested on Fedora 45, and on Ubuntu with Chrome installed (starts and opens). To build the AppImage yourself, run `appimage/build.sh`.
 
 ## Installation from source
 
@@ -155,7 +162,7 @@ chmod +x JW-Library-Linux-x86_64.AppImage
 ./JW-Library-Linux-x86_64.AppImage
 ```
 
-No hay que instalar nada más. El primer arranque tarda varios minutos porque descarga la app y sus componentes. **No muevas el archivo** después: el icono del menú apunta a él. Solo está probado en Fedora.
+En Fedora no hay que instalar nada más. **En Ubuntu instala antes Google Chrome** (ver los comandos [arriba](#easiest-way-the-appimage)). El primer arranque tarda varios minutos porque descarga la app y sus componentes. **No muevas el archivo** después: el icono del menú apunta a él. Probado en Fedora y, con Chrome instalado, en Ubuntu.
 
 ### Instalación desde el código
 
