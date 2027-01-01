@@ -118,3 +118,7 @@ rm ~/.local/share/applications/chrome-tauri.localhost__-Default.desktop
 rm ~/.local/share/mime/packages/jw-library-linux.xml
 rm -f ~/.local/share/icons/hicolor/150x150/apps/jw-library-linux.png
 ```
+
+## License
+
+[MIT](LICENSE), for the scripts in this repository only. JW Library, Wine and the WebView2 runtime have their own terms.
