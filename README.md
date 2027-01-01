@@ -1,0 +1,120 @@
+# JW Library on Linux
+
+Run **JW Library for Windows (version 26)** on Linux: the app's interface in a native browser window, its engine running unseen under plain Wine.
+
+> **Unofficial.** This project is not affiliated with, endorsed by or supported by Watch Tower Bible and Tract Society of Pennsylvania. "JW Library" is their app. **This repository contains none of it**: the installer downloads it from Microsoft's servers onto your own computer.
+
+## Status
+
+Tested on Fedora 45, KDE Plasma (Wayland), Wine 11.23 Staging, Google Chrome, JW Library 26.12.1040.0, WebView2 159.
+
+| Works | Does not work / not tested |
+|---|---|
+| Reading, Bible, search | Connection-status detection (fails; downloads still work) |
+| Audio and video, streamed and downloaded | Choosing another download folder (Windows "libraries" are missing) |
+| Downloading publications and videos | Exporting and restoring backups: **not tested** |
+| Notes | Dragging files onto the window |
+| "Open in new window", external links | Automatic app updates |
+| Opening `.jwpub` files by double-click | Other distributions, desktops and Chromium: **not tested** |
+
+## How it works
+
+JW Library 26 is a [Tauri](https://tauri.app) app: a web front end (shown on Windows by Microsoft's WebView2) and a native back end written in Rust. Under Wine the back end runs well; drawing the web view is the weak part. So the two halves are split:
+
+```
+  Linux                                          Wine (window made invisible)
+  +---------------------------+                  +-----------------------------+
+  | Chrome / Chromium window  |                  | jw-library.exe              |
+  |  - the app's web UI       |                  |  - Rust back end: database, |
+  |  - a small Tauri stand-in |                  |    downloads                |
+  +-------------+-------------+                  |  - WebView2, never seen     |
+                | HTTP proxy                     +--------------+--------------+
+                v                                               ^
+             jwlib.py ------------- DevTools protocol ----------+
+```
+
+1. `jwlib.py` starts the app under Wine with a DevTools port open on its WebView2, and `hide.exe` makes its window invisible. The page inside Wine is then sent to a static file of the app, where Tauri is still reachable but the interface no longer runs (two running interfaces would each install every download, and fail).
+2. It then starts the browser with `jwlib.py` as its HTTP proxy. Requests for `http://tauri.localhost` are answered with what the page inside Wine fetches; a short script is added to the HTML that provides `window.__TAURI_INTERNALS__`.
+3. Every command the interface sends (`invoke`) is relayed to the real Tauri inside Wine, and events come back the same way. HTTPS traffic (streams, images) is simply tunnelled.
+4. Closing the window ends Wine too.
+
+A few things are handled on the Linux side: external links (`xdg-open`), new windows (browser windows) and opened `.jwpub` files.
+
+### Workarounds for Wine
+
+| Problem | Fix applied by these scripts |
+|---|---|
+| WebView2 crashes at start | `msedgewebview2.exe` alone is told it runs on Windows 7 |
+| The app overrides browser options | The DevTools port is set through the WebView2 policy registry key |
+| Sign-in library crashes the runtime | `oneauth.dll` is renamed to `oneauth.dll.disabled` |
+| Random crash at start in `RevokeDragDrop` (window of another process) | The prefix gets a copy of Wine's `ole32.dll` in which that function does nothing, rebuilt from your installed Wine |
+| A start that still fails | It is retried once |
+
+Your system's Wine is never modified; everything lives in `~/.local/share/jw-library-linux/`.
+
+## Installation
+
+### 1. Requirements
+
+Fedora:
+
+```bash
+sudo dnf install wine mingw64-gcc python3
+```
+
+and Google Chrome (or Chromium). On other distributions you need the equivalents (`gcc-mingw-w64-x86-64` on Debian/Ubuntu); if `ole32.dll` is not found, add your Wine's `x86_64-windows` folder to `WINE_DLLS` in `jwlib.py`.
+
+### 2. Install
+
+```bash
+git clone https://github.com/josueres/jw-library-linux.git
+cd jw-library-linux
+python3 install.py
+```
+
+You do not need to get the app yourself: the installer:
+
+1. downloads JW Library 26 (about 340 MB) from **Microsoft's own servers**, the same package the Microsoft Store installs ([product 9WZDNCRFJ3B4](https://apps.microsoft.com/detail/9wzdncrfj3b4)). No Microsoft account is needed; see `download.py`,
+2. creates a dedicated Wine prefix,
+3. downloads Microsoft's WebView2 runtime from Microsoft and installs it there,
+4. applies the settings above,
+5. compiles `hide.c`,
+6. adds a "JW Library" menu entry and associates `.jwpub` files.
+
+Allow some minutes and about 4 GB of free disk space.
+
+If you already have the package, pass it instead: `python3 install.py FILE.msixbundle` (a `.msix` or an extracted folder also work). The offline installer on jw.org is the older 15.x app, a different kind of program that does **not** work here.
+
+### 3. Use
+
+Open **JW Library** from your menu; the first start takes about 15 seconds or more. Double-click a `.jwpub` file to install it.
+
+## Updating the app
+
+Run `python3 install.py` again: it downloads the newest version. Your data stays in the prefix. Back up first:
+
+```
+~/.local/share/jw-library-linux/prefix/drive_c/users/$USER/AppData/Local/org.jw.jwlibrary
+```
+
+## Troubleshooting
+
+- Messages from the launcher are shown as desktop notifications; run `python3 -I ~/.local/share/jw-library-linux/jwlib.py` in a terminal to see them.
+- `~/.local/share/jw-library-linux/wine.log` holds Wine's output from the last start.
+- `JW_BRIDGE_LOG=1` prints every command relayed. The log can contain what you do in the app, so check it before sharing it.
+- A Wine update can break things. Please include your Wine version in bug reports.
+
+## Security
+
+- Only the browser started by `jwlib.py` may use its proxy (each connection is checked against that process tree).
+- While the app is open, WebView2 listens on a random local DevTools port. Web pages are refused, but **another program running on your computer could find it and control the app**.
+- `JW_CHROME_DEBUG=<port>` opens the browser window to local programs as well. Use it only for development.
+
+## Uninstall
+
+```bash
+rm -rf ~/.local/share/jw-library-linux          # this also deletes your notes and downloads
+rm ~/.local/share/applications/chrome-tauri.localhost__-Default.desktop
+rm ~/.local/share/mime/packages/jw-library-linux.xml
+rm -f ~/.local/share/icons/hicolor/150x150/apps/jw-library-linux.png
+```
