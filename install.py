@@ -114,7 +114,7 @@ def setup_prefix():
 
 def get_chrome():
     """unpack Google's own package into our folder, for systems that have no browser we can use"""
-    if any(map(shutil.which, jwlib.BROWSERS)):
+    if jwlib.system_browser() or any(shutil.which(b) for b in jwlib.BROWSERS if b.startswith(jwlib.OWN)):
         return
     step('Downloading Google Chrome from Google (about 120 MB)')
     package = os.path.join(jwlib.OWN, 'chrome.deb')

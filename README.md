@@ -65,7 +65,7 @@ chmod +x JW-Library-Linux-x86_64.AppImage
 
 It bundles Wine and Python, so there is nothing else to install. On the first start it downloads JW Library and WebView2 from Microsoft (and Google Chrome from Google if you have no browser it can use), which takes several minutes, and adds a menu entry. **Keep the file where it is**: the menu entry points to it. It needs FUSE, as AppImages usually do.
 
-**Ubuntu: install Google Chrome first.** Ubuntu does not let the Chrome downloaded into your home folder run:
+**Ubuntu: install Google Chrome first.** Ubuntu does not let a Chrome downloaded into your home folder run, so the AppImage asks for it before downloading anything:
 
 ```bash
 wget https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb

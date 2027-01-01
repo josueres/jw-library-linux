@@ -535,7 +535,39 @@ def distro():
     return 'fedora' if {'fedora', 'rhel'} & set(words) else ''
 
 
-def browser_help(family, spanish, log):
+# set by Ubuntu 23.10 and later: programs in a home folder may not create the sandbox a browser needs
+RESTRICTION = '/proc/sys/kernel/apparmor_restrict_unprivileged_userns'
+
+
+def is_snap(path):
+    """a snap browser cannot keep its profile in our folder"""
+    if path.startswith('/snap/') or os.path.realpath(path) == '/usr/bin/snap':
+        return True
+    try:
+        with open(path, 'rb') as f:                 # Ubuntu's chromium-browser is a script that starts the snap
+            head = f.read(4096)
+    except OSError:
+        return False
+    return head.startswith(b'#!') and b'/snap/bin/' in head
+
+
+def system_browser():
+    return next((p for p in filter(None, map(shutil.which, BROWSERS))
+                 if not p.startswith(OWN + os.sep) and not is_snap(p)), None)
+
+
+def needs_browser_first():
+    """True when no installed browser will do and a downloaded one would not be allowed to run"""
+    if system_browser():
+        return False
+    try:
+        with open(RESTRICTION) as f:
+            return f.read().strip() == '1'
+    except OSError:
+        return False
+
+
+def browser_help(family, spanish, log, before=False):
     """title, explanation and commands for a browser that does not start"""
     commands = {'debian': f'wget {DEB}\nsudo apt install ./{DEB.rsplit("/", 1)[1]}',
                 'fedora': f'sudo dnf install {RPM}'}.get(family, '')
@@ -546,6 +578,11 @@ def browser_help(family, spanish, log):
         fix = ('Instala Google Chrome con estos comandos en una terminal y vuelve a abrir JW Library:' if commands else
                'Instala Google Chrome o Chromium desde el gestor de software de tu sistema y vuelve a abrir JW Library.')
         rest = f'No se pierde nada ni se vuelve a descargar la app.\nDetalle del error: {log}'
+        if before:
+            title = 'Primero instala Google Chrome'
+            why = ('Tu sistema no permite ejecutar un navegador guardado en tu carpeta personal, así que JW Library '
+                   'necesita un Google Chrome instalado en el sistema.')
+            rest = 'Todavía no se ha descargado nada.'
     else:
         title = 'JW Library cannot open'
         why = ('Most likely your system does not let a browser stored in your home folder run (Ubuntu does this).'
@@ -553,13 +590,18 @@ def browser_help(family, spanish, log):
         fix = ('Install Google Chrome with these commands in a terminal, then open JW Library again:' if commands else
                "Install Google Chrome or Chromium from your system's software manager, then open JW Library again.")
         rest = f'Nothing is lost and the app is not downloaded again.\nError details: {log}'
+        if before:
+            title = 'Install Google Chrome first'
+            why = ('Your system does not let a browser stored in your home folder run, so JW Library needs Google '
+                   'Chrome installed on the system.')
+            rest = 'Nothing has been downloaded yet.'
     return title, f'{why}\n\n{fix}', commands, rest
 
 
-def show_browser_help():
+def show_browser_help(before=False):
     language = os.environ.get('LC_ALL') or os.environ.get('LC_MESSAGES') or os.environ.get('LANG') or ''
     spanish = language.lower().startswith('es')
-    title, text, commands, rest = browser_help(distro(), spanish, os.path.join(OWN, 'browser.log'))
+    title, text, commands, rest = browser_help(distro(), spanish, os.path.join(OWN, 'browser.log'), before)
     body = '\n\n'.join(part for part in (title, text, commands, rest) if part)
     print(body, flush=True)
     copier = next((c for c in (['wl-copy'], ['xclip', '-selection', 'clipboard'], ['xsel', '-ib'])
@@ -581,7 +623,8 @@ def show_browser_help():
 
 
 def find_browser():
-    found = next(filter(None, map(shutil.which, BROWSERS)), None)
+    # the system's own first; failing that, whatever there is, including our download
+    found = system_browser() or next(filter(None, map(shutil.which, BROWSERS)), None)
     if not found:
         raise RuntimeError('Google Chrome or Chromium is required')
     return found

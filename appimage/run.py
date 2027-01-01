@@ -54,5 +54,8 @@ def install():
 
 if __name__ == '__main__':
     if not os.path.isfile(os.path.join(jwlib.OWN, 'installed')):
+        if jwlib.needs_browser_first():             # say so before downloading anything
+            jwlib.show_browser_help(before=True)
+            sys.exit(1)
         install()
     jwlib.main()
