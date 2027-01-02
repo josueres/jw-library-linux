@@ -20,6 +20,8 @@ Tested on Fedora 45, KDE Plasma (Wayland), Wine 11.23 Staging, Google Chrome, JW
 | "Open in new window", external links | |
 | Opening `.jwpub` files by double-click | |
 | Playing on a second screen, with the controls in the main window | |
+| Importing and exporting playlists | |
+| Share: links go to the clipboard, files are saved with your desktop's window | |
 | Updating the app, and going back to the previous version | |
 
 ## How it works

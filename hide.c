@@ -1,4 +1,5 @@
-/* Keeps JW Library's main window invisible while it only serves as the engine; its dialogs stay visible. */
+/* Keeps JW Library's window invisible while it only serves as the engine. Dialogs stay visible: one that this
+ * program hid would leave the app waiting for an answer nobody can give. */
 #include <windows.h>
 #include <wchar.h>
 
@@ -9,7 +10,10 @@ static BOOL CALLBACK each(HWND w, LPARAM unused)
     LONG ex;
     HANDLE p;
 
+    WCHAR kind[16];
+
     if (!IsWindowVisible(w) || GetWindow(w, GW_OWNER)) return TRUE;
+    if (GetClassNameW(w, kind, 16) && !wcscmp(kind, L"#32770")) return TRUE;     /* a dialog */
     ex = GetWindowLongW(w, GWL_EXSTYLE);
     if ((ex & WS_EX_TOOLWINDOW) && (ex & WS_EX_LAYERED)) return TRUE;
     GetWindowThreadProcessId(w, &pid);

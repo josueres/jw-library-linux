@@ -144,6 +144,16 @@ PICKERS = {     # command: (several files?, patterns, answer for "cancelled")
     'pick_importable_files_command': (True, '*.jwpub *.jwlplaylist *.jwlibrary *.mp4 *.m4v *.mp3 *.jpg *.jpeg *.png', []),
     'pick_importable_videos_command': (True, '*.mp4 *.m4v', []),
     'pick_importable_media_command': (False, '*.mp4 *.m4v *.mp3 *.jpg *.jpeg *.png', None),
+    'pick_playlist_files_command': (True, '*.jwlplaylist', []),
+    'pick_upgrade_package_command': (False, '*', None),
+}
+
+# command: (the command that builds the file without asking where to put it, its arguments, the file's extension)
+SAVERS = {
+    'export_backup_command': ('stage_backup_share_file_command', (), '.jwlibrary'),
+    'save_staged_backup_command': (None, (), '.jwlibrary'),
+    'export_playlist_command': ('stage_playlist_share_file_command', ('playlistId',), '.jwlplaylist'),
+    'save_staged_playlist_command': (None, (), '.jwlplaylist'),
 }
 
 
@@ -688,31 +698,66 @@ def window_closed(view):
                        json.dumps({'label': label}).encode(), 30)
 
 
-def save_backup(args, headers):
+def save_file(command, args, headers):
+    """let the app build the file, then put it where the person says"""
+    stage, needed, extension = SAVERS[command]
     staged = args.get('stagedPath')
     if not staged:
-        status, pairs, data = engine.request('POST', 'http://ipc.localhost/stage_backup_share_file_command', headers, b'{}')
+        status, pairs, data = engine.request('POST', 'http://ipc.localhost/' + stage, headers,
+                                             json.dumps({k: args.get(k) for k in needed}).encode())
         if dict((k.lower(), v) for k, v in pairs).get('tauri-response') != 'ok':
             return {'err': data.decode('utf-8', 'replace')}
         staged = json.loads(data)
     source = linux_path(staged)
-    chosen = dialog(str(args.get('filterName') or 'JW Library'), '*.jwlibrary', save_as=os.path.basename(source))
+    title = str(args.get('filterName') or 'JW Library')
+    chosen = dialog(title, '*' + extension, save_as=os.path.basename(source))
     if not chosen:
         return {'ok': None}
-    target = chosen[0] if chosen[0].lower().endswith('.jwlibrary') else chosen[0] + '.jwlibrary'
+    target = chosen[0] if chosen[0].lower().endswith(extension) else chosen[0] + extension
     shutil.copyfile(source, target)
     return {'ok': target}
 
 
-def handled_here(command, args, headers):
+def share(options, view):
+    """Linux has no share sheet: text and links go to the clipboard, files are saved wherever the person says"""
+    language = os.environ.get('LC_ALL') or os.environ.get('LC_MESSAGES') or os.environ.get('LANG') or ''
+    spanish = language.lower().startswith('es')
+    paths = [linux_path(p) for p in options.get('filePaths') or []]
+    files = [(os.path.basename(f.get('name') or 'file'), base64.b64decode(f['data']), None)
+             for f in options.get('files') or []]
+    files += [(os.path.basename(p), None, p) for p in paths]
+    title = options.get('title') or ('Compartir' if spanish else 'Share')
+    for name, data, source in files:
+        extension = os.path.splitext(name)[1] or ''
+        chosen = dialog(title, '*' + extension, save_as=name)
+        if not chosen:
+            break
+        if source:
+            shutil.copyfile(source, chosen[0])
+        else:
+            with open(chosen[0], 'wb') as f:
+                f.write(data)
+    words = '\n'.join(dict.fromkeys(w for w in (options.get('text'), options.get('url')) if w))
+    if words and not files:
+        # the window asking was just clicked, so it may write to the clipboard; if not, show the text to copy
+        engine.script(view, 'navigator.clipboard.writeText(%s).catch(()=>prompt("",%s))' % (json.dumps(words), json.dumps(words)))
+        notify('Copiado al portapapeles.' if spanish else 'Copied to the clipboard.')
+    return {'ok': {'customAction': None}}
+
+
+def handled_here(command, args, headers, view=1):
     """commands that must happen on the Linux side; None if the app should get it"""
     label = args.get('label') if isinstance(args, dict) else None
     if command == 'open_url_in_browser_command':
         return open_link(args.get('url'))
     if command in PICKERS:
         return choose_files(command, args)
-    if command in ('export_backup_command', 'save_staged_backup_command'):
-        return save_backup(args, headers)
+    if command == 'plugin:vnidrop-share|can_share':
+        return {'ok': {'value': True}}
+    if command == 'plugin:vnidrop-share|share':
+        return share(args.get('options') or {}, view)
+    if command in SAVERS:
+        return save_file(command, args, headers)
     if command == 'take_pending_opened_files_command':
         return {'ok': take_files()}
     plugin, _, action = command.partition('|')
@@ -789,7 +834,7 @@ class Handler(BaseHTTPRequestHandler):
                     args = json.loads(data or b'{}')
                 except ValueError:
                     args = {}
-                out = handled_here(command, args, headers)
+                out = handled_here(command, args, headers, view)
                 if out is not None:
                     ok = 'err' not in out
                     return self.reply(200, IPC_ANSWER + [('Tauri-Response', 'ok' if ok else 'error')],
