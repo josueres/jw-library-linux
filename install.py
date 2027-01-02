@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Set up JW Library on Linux: a Wine prefix, Microsoft's WebView2 runtime, your copy of the app and a menu entry.
+"""Set up JW Library on Linux: a Wine prefix, your copy of the app, our stand-in for WebView2 and a menu entry.
 
     python3 install.py [PACKAGE]
 
 Without PACKAGE, the app is downloaded from Microsoft's servers (see download.py). PACKAGE can be a .msixbundle, a
 .msix, or an already extracted folder containing jw-library.exe. Nothing from the app is part of this repository.
 """
-import argparse, glob, io, os, shutil, subprocess, sys, tarfile, urllib.parse, urllib.request, zipfile
+import argparse, io, os, shutil, subprocess, sys, tarfile, urllib.parse, urllib.request, zipfile
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
@@ -14,13 +14,12 @@ sys.dont_write_bytecode = True
 import download
 import jwlib
 
-WEBVIEW2 = 'https://go.microsoft.com/fwlink/p/?LinkId=2124701'      # Evergreen standalone installer, x64
 DESKTOP = 'chrome-tauri.localhost__-Default.desktop'               # must match the browser window's identifier
 DATA_HOME = os.environ.get('XDG_DATA_HOME') or os.path.expanduser('~/.local/share')
 
 
 APPIMAGE = os.environ.get('APPIMAGE')             # set when running as an AppImage
-PREBUILT = os.path.join(HERE, 'hide.exe')
+PREBUILT = os.path.join(HERE, 'hide.exe')          # the AppImage ships both Windows files already built
 CHROME = 'https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb'
 
 
@@ -31,7 +30,7 @@ def step(text):
 def check():
     needed = ['wine', 'wineserver']
     if not os.path.isfile(PREBUILT):
-        needed.append('x86_64-w64-mingw32-gcc')
+        needed += ['x86_64-w64-mingw32-gcc', 'x86_64-w64-mingw32-windres']
     missing = [n for n in needed if not shutil.which(n)]
     if not APPIMAGE and not any(map(shutil.which, jwlib.BROWSERS)):
         missing.append('google-chrome or chromium')
@@ -87,29 +86,6 @@ def setup_prefix():
     step('Creating the Wine prefix')
     wine('wineboot', '-i')
     wait()
-    if not jwlib.runtime_folder():
-        step('Downloading the WebView2 runtime from Microsoft (about 200 MB)')
-        installer = os.path.join(jwlib.OWN, 'webview2-setup.exe')
-        urllib.request.urlretrieve(WEBVIEW2, installer)
-        step('Installing the WebView2 runtime (a few minutes)')
-        wine(installer, '/silent', '/install', check=False)
-        subprocess.run([jwlib.WINESERVER, '-k'], env=jwlib.ENV)
-        wait()
-        os.remove(installer)
-        if not jwlib.runtime_folder():
-            sys.exit('The WebView2 runtime did not install.')
-    step('Applying the two settings the web view needs')
-    # it crashes on start unless it believes it is on Windows 7 (only this program is told so)
-    wine('reg', 'add', r'HKCU\Software\Wine\AppDefaults\msedgewebview2.exe', '/v', 'Version', '/d', 'win7', '/f')
-    # the app passes its own browser options, so ours (above all the DevTools port) go in as a policy
-    for hive in ('HKCU', 'HKLM'):
-        wine('reg', 'add', hive + r'\Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments',
-             '/v', 'jw-library.exe', '/d', jwlib.ARGS, '/f')
-    wait()
-    # this Microsoft sign-in library crashes the runtime under Wine
-    for dll in glob.glob(os.path.join(jwlib.PREFIX, 'drive_c/Program Files (x86)/Microsoft/Edge*/**/oneauth.dll'),
-                         recursive=True):
-        os.replace(dll, dll + '.disabled')
 
 
 def get_chrome():
@@ -146,7 +122,9 @@ def build_helper():
         return
     for name in ('updater.py', 'download.py', 'install.py'):        # what updating later needs
         shutil.copy(os.path.join(HERE, name), os.path.join(jwlib.OWN, name))
-    step('Building the helper that keeps the Wine window out of sight')
+    step('Building the two small Windows files: the WebView2 stand-in and the window hider')
+    subprocess.run(['sh', os.path.join(HERE, 'shim/build.sh'),
+                    os.path.join(jwlib.OWN, 'EmbeddedBrowserWebView.dll')], check=True)
     subprocess.run(['x86_64-w64-mingw32-gcc', '-O2', '-mwindows', '-o', os.path.join(jwlib.OWN, 'hide.exe'),
                     os.path.join(HERE, 'hide.c')], check=True)
     shutil.copy(os.path.join(HERE, 'jwlib.py'), os.path.join(jwlib.OWN, 'jwlib.py'))

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Build the AppImage. It bundles Wine, Python and these scripts; the app, WebView2 and (if missing) Chrome are
+# Build the AppImage. It bundles Wine, Python and these scripts; the app and (if missing) Chrome are
 # downloaded by each user from their publishers on first start.
-#   needs: curl, tar, xz, sha256sum, x86_64-w64-mingw32-gcc
+#   needs: curl, tar, xz, sha256sum, x86_64-w64-mingw32-gcc and -windres
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 dl=${DOWNLOADS:-$repo/appimage/dl}
@@ -26,6 +26,8 @@ tar -xf "$dl/$python_file" -C "$dir"                               # unpacks to 
 rm -rf "$dir/wine/include" "$dir/wine/share/man"
 cp "$repo"/{jwlib.py,install.py,download.py,updater.py,hide.c,LICENSE} "$repo/appimage/run.py" "$dir/app/"
 x86_64-w64-mingw32-gcc -O2 -s -mwindows -o "$dir/app/hide.exe" "$repo/hide.c"
+sh "$repo/shim/build.sh" "$dir/app/EmbeddedBrowserWebView.dll"
+cp "$repo/shim/LICENSE-WebView2.txt" "$dir/"
 cp "$repo/appimage/THIRD-PARTY.md" "$dir/"
 install -m755 "$repo/appimage/AppRun" "$dir/AppRun"
 cp "$repo"/appimage/jw-library-linux.{desktop,svg,png} "$dir/"

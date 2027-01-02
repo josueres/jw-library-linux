@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""JW Library on Linux: its web front end in a native browser window, its Tauri back end running (unseen) under Wine.
+"""JW Library for Windows on Linux: its interface in a native browser window, its back end (unseen) under Wine.
 
-Running this starts both, and closing the window ends both. The browser uses this program as its HTTP proxy: pages and
-images are fetched by the page inside Wine (over the DevTools protocol); a small shim in the browser stands in for
-Tauri and relays every command to the real one. Only the browser started here may use the proxy.
+The app is a Tauri program: a web interface shown by Microsoft's WebView2, and a Rust back end. Here a small library of
+our own (shim/) takes WebView2's place under Wine: it draws nothing, and passes the back end's requests and scripts to
+this program over a local connection. The browser uses this program as its proxy, and only the browser started here
+may use it.
 """
-import base64, fcntl, getpass, json, os, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time, urllib.parse, urllib.request, uuid
+import base64, fcntl, getpass, json, os, queue, re, secrets, shutil, signal, socket, struct, subprocess, sys
+import tempfile, threading, time, urllib.parse, urllib.request, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -13,8 +15,7 @@ OWN = os.environ.get('JWLIB_HOME') or os.path.join(
     os.environ.get('XDG_DATA_HOME') or os.path.expanduser('~/.local/share'), 'jw-library-linux')
 PREFIX = os.path.join(OWN, 'prefix')        # a plain Wine prefix of its own
 APPDIR = os.path.join(OWN, 'app')           # the files of the app's Store package (put there by install.py)
-PORT_FILE = os.path.join(PREFIX, 'drive_c/users', getpass.getuser(),
-                         'AppData/Local/org.jw.jwlibrary/EBWebView/DevToolsActivePort')
+DATA = os.path.join(PREFIX, 'drive_c/users', getpass.getuser(), 'AppData/Local/org.jw.jwlibrary')
 WINE = shutil.which('wine') or 'wine'
 WINESERVER = shutil.which('wineserver') or 'wineserver'
 # where distributions keep Wine's own Windows libraries
@@ -28,318 +29,17 @@ BROWSERS = ('google-chrome', 'google-chrome-stable', 'chromium', 'chromium-brows
             os.path.join(OWN, 'chrome/opt/google/chrome/google-chrome'))      # the AppImage's own download
 
 
-def runtime_folder():
-    """Windows path of the WebView2 runtime installed in the prefix"""
-    base = os.path.join(PREFIX, 'drive_c/Program Files (x86)/Microsoft/EdgeWebView/Application')
-    found = [d for d in (os.listdir(base) if os.path.isdir(base) else [])
-             if os.path.isfile(os.path.join(base, d, 'msedgewebview2.exe'))]
-    if not found:
-        return ''
-    newest = max(found, key=lambda v: [int(n) for n in v.split('.')])
-    return 'C:\\Program Files (x86)\\Microsoft\\EdgeWebView\\Application\\' + newest
-
-
-# also set in the prefix's registry, which is what the app's web engine obeys
-ARGS = ('--remote-debugging-port=0 --disable-gpu --disable-background-timer-throttling '
-        '--disable-renderer-backgrounding --disable-backgrounding-occluded-windows')
-ENV = dict(os.environ, WINEPREFIX=PREFIX, WINEDEBUG='-all', WINEDLLOVERRIDES='mscoree,mshtml=d;winedbg.exe=d;winemenubuilder.exe=d;ole32=n,b',
-           WEBVIEW2_BROWSER_EXECUTABLE_FOLDER=runtime_folder(), WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=ARGS)
-# files opened from Linux wait here, as copies, until the window asks for them (the app may delete what it is given)
+# the stand-in for WebView2, put where the app looks for a "fixed version" runtime
+WEBVIEW = '159.0.4402.78'
+SHIM_DLL = os.path.join(HERE, 'EmbeddedBrowserWebView.dll')
+SHIM_HOME = os.path.join(PREFIX, 'drive_c/jwshim', WEBVIEW, 'EBWebView/x64')
+ENV = dict(os.environ, WINEPREFIX=PREFIX, WINEDEBUG='-all',
+           WINEDLLOVERRIDES='mscoree,mshtml=d;winedbg.exe=d;winemenubuilder.exe=d;ole32=n,b',
+           WEBVIEW2_BROWSER_EXECUTABLE_FOLDER=r'C:\jwshim' + '\\' + WEBVIEW)
 OPEN = os.path.join(PREFIX, 'drive_c/jw-open')
-CDP = 0         # chosen by the browser in Wine at each start
 browser = None  # the only process tree allowed to use the proxy
 APP = 'http://tauri.localhost'
 LOG = os.environ.get('JW_BRIDGE_LOG') == '1'
-
-
-class Wine:
-    """one DevTools connection to the page in Wine; calls may overlap"""
-
-    def __init__(self):
-        self.lost = lambda: None
-        page = [p for p in json.load(urllib.request.urlopen(f'http://127.0.0.1:{CDP}/json', timeout=5))
-                if p['type'] == 'page' and p['url'].startswith(APP)][0]
-        path = page['webSocketDebuggerUrl'].split(str(CDP), 1)[1]
-        self.sock = socket.create_connection(('127.0.0.1', CDP), timeout=None)
-        key = base64.b64encode(os.urandom(16)).decode()
-        self.sock.sendall(f'GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{CDP}\r\nUpgrade: websocket\r\n'
-                          f'Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n'.encode())
-        self.file = self.sock.makefile('rb')
-        assert b'101' in self.file.readline()
-        while self.file.readline() not in (b'\r\n', b''):
-            pass
-        self.lock, self.next, self.waiting = threading.Lock(), 0, {}
-        threading.Thread(target=self._read, daemon=True).start()
-
-    def _read(self):
-        try:
-            self._messages()
-        except (OSError, ValueError):
-            self.lost()
-
-    def _messages(self):
-        buf = b''
-        while True:
-            b0, b1 = self.file.read(2)
-            n = b1 & 127
-            if n == 126:
-                n = struct.unpack('>H', self.file.read(2))[0]
-            elif n == 127:
-                n = struct.unpack('>Q', self.file.read(8))[0]
-            buf += self.file.read(n)
-            if b0 & 0x80:
-                msg, buf = json.loads(buf), b''
-                slot = self.waiting.pop(msg.get('id'), None)
-                if slot:
-                    slot[1] = msg
-                    slot[0].set()
-
-    def eval(self, expr, timeout=120):
-        result = self.call('Runtime.evaluate', {'expression': expr, 'returnByValue': True, 'awaitPromise': True}, timeout)
-        if 'exceptionDetails' in result:
-            raise RuntimeError(result['exceptionDetails'].get('exception', {}).get('description', 'error'))
-        return result.get('result', {}).get('value')
-
-    def call(self, method, params, timeout=120):
-        slot = [threading.Event(), None]
-        with self.lock:
-            self.next += 1
-            ident = self.next
-            self.waiting[ident] = slot
-            data = json.dumps({'id': ident, 'method': method, 'params': params}).encode()
-            n = len(data)
-            head = b'\x81' + (bytes([0x80 | n]) if n < 126 else
-                              bytes([0x80 | 126]) + struct.pack('>H', n) if n < 65536 else
-                              bytes([0x80 | 127]) + struct.pack('>Q', n))
-            mask = os.urandom(4)
-            key = int.from_bytes((mask * (n // 4 + 1))[:n], 'big')
-            self.sock.sendall(head + mask + (int.from_bytes(data, 'big') ^ key).to_bytes(n, 'big'))
-        if not slot[0].wait(timeout):
-            raise TimeoutError('the app under Wine did not answer')
-        return slot[1].get('result', {})
-
-
-# helpers installed in the page inside Wine
-WINE_SIDE = r'''(()=>{ if(window.__br) return true; const T=window.__TAURI_INTERNALS__;
-const b64=u=>{let s='';for(let i=0;i<u.length;i+=32768)s+=String.fromCharCode.apply(null,u.subarray(i,i+32768));return btoa(s)};
-const unb64=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));
-const boxes=new Map(); const box=c=>{ if(!boxes.has(c)) boxes.set(c,{q:[],wake:null}); return boxes.get(c) }; const ids=new Map();
-const relay=(remote,c)=>{ if(!ids.has(remote)) ids.set(remote,T.transformCallback(p=>{const b=box(c); b.q.push({id:remote,payload:enc(p)}); if(b.wake){b.wake();b.wake=null}})); return ids.get(remote) };
-const enc=v=>v instanceof ArrayBuffer?{__bin:b64(new Uint8Array(v))}:ArrayBuffer.isView(v)?{__bin:b64(new Uint8Array(v.buffer,v.byteOffset,v.byteLength))}:v;
-const dec=(v,c)=>{ if(typeof v==='string'&&v.startsWith('__CHANNEL__:')) return '__CHANNEL__:'+relay(+v.slice(12),c);
-  if(Array.isArray(v)) return v.map(x=>dec(x,c));
-  if(v&&typeof v==='object'){ if('__bin' in v) return unb64(v.__bin); const o={}; for(const k in v) o[k]=dec(v[k],c); return o } return v };
-window.__br={
- async invoke(cmd,args,opts,c){ let a=dec(args,c); if(cmd==='plugin:event|listen') a.handler=relay(a.handler,c);
-   try{ return {ok:enc(await T.invoke(cmd,a,opts))} }catch(e){ return {err:e instanceof Error?String(e):e} } },
- async events(c){ const b=box(c); if(!b.q.length) await new Promise(r=>{b.wake=r; setTimeout(r,5000)}); return b.q.splice(0) },
- async fetch(url,method,headers,body){ const r=await fetch(url,{method,headers,body:body?unb64(body):undefined});
-   return {status:r.status, headers:[...r.headers], body:b64(new Uint8Array(await r.arrayBuffer()))} },
-};
-return true })()'''
-
-# the stand-in for Tauri in the native browser
-SHIM = r'''(()=>{ const info=__INFO__;
-const b64=u=>{let s='';for(let i=0;i<u.length;i+=32768)s+=String.fromCharCode.apply(null,u.subarray(i,i+32768));return btoa(s)};
-const unb64=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));
-const callbacks=new Map();
-const openers=new Set();
-const client=crypto.randomUUID();
-const label=window.name||'main';
-if(label!=='main') info.metadata={currentWindow:{label},currentWebview:{label,windowLabel:label}};
-// a second window is a browser window: the one under Wine is hidden and must not be touched by it
-function local(cmd,args){
-  if(label==='main'&&cmd==='plugin:event|listen'&&args.event==='file-opened') openers.add(args.handler);
-  if(cmd==='plugin:webview|create_webview_window'){ const o=args.options||{};
-    window.open(new URL(o.url||'/',location.origin).href, o.label||'w'+Date.now(), 'popup,width='+Math.round(o.width||1000)+',height='+Math.round(o.height||750));
-    return {value:null} }
-  if(label==='main') return null;
-  if(cmd==='plugin:window|close'||cmd==='plugin:window|destroy'||cmd==='plugin:webview|webview_close'){ window.close(); return {value:null} }
-  if(cmd==='plugin:window|set_title'){ document.title=args.value; return {value:null} }
-  if(args&&args.label===label) args.label='main';
-  if(cmd==='plugin:event|listen') args.target={kind:'Any'};
-  return null }
-function transformCallback(cb,once){ const id=crypto.getRandomValues(new Uint32Array(1))[0];
-  callbacks.set(id,p=>{ if(once) callbacks.delete(id); cb&&cb(p) }); return id }
-function plain(v){ if(v instanceof ArrayBuffer) return {__bin:b64(new Uint8Array(v))};
-  if(ArrayBuffer.isView(v)) return {__bin:b64(new Uint8Array(v.buffer,v.byteOffset,v.byteLength))};
-  if(v&&typeof v==='object'){ if(typeof v.__TAURI_TO_IPC_KEY__==='function') return plain(v.__TAURI_TO_IPC_KEY__());
-    if(typeof v.toJSON==='function') return plain(v.toJSON());
-    if(v instanceof Map) v=Object.fromEntries(v);
-    if(Array.isArray(v)) return v.map(plain); const o={}; for(const k in v) o[k]=plain(v[k]); return o } return v }
-const back=v=>v&&typeof v==='object'&&'__bin' in v?unb64(v.__bin).buffer:v;
-async function invoke(cmd,args={},opts){ const here=local(cmd,args); if(here) return here.value;
-  const r=await (await fetch('/__bridge/invoke',{method:'POST',
-    body:JSON.stringify({client,cmd,args:plain(args),opts:opts?{headers:opts.headers?Object.fromEntries(new Headers(opts.headers)):undefined}:undefined})})).json();
-  if('err' in r) throw r.err; return back(r.ok) }
-Object.defineProperty(window,'__TAURI_INTERNALS__',{value:{plugins:info.plugins,metadata:info.metadata,invoke,transformCallback,
-  unregisterCallback:id=>callbacks.delete(id), runCallback:(id,p)=>{const f=callbacks.get(id); f&&f(p)},
-  convertFileSrc:(path,protocol='asset')=>'http://'+protocol+'.localhost/'+encodeURIComponent(path), ipc:()=>{}}});
-window.__TAURI_EVENT_PLUGIN_INTERNALS__={unregisterListener:(e,id)=>callbacks.delete(id)};
-if(info.os) window.__TAURI_OS_PLUGIN_INTERNALS__=info.os;
-window.isTauri=true;
-(async()=>{ for(;;){ try{ for(const ev of await (await fetch('/__bridge/events?c='+client)).json()){ if(ev.open){ for(const id of openers){ const g=callbacks.get(id); g&&g({event:'file-opened',id:0,payload:null}) } continue }
-      const f=callbacks.get(ev.id); f&&f(back(ev.payload)) } }
-  catch(e){ await new Promise(r=>setTimeout(r,1000)) } } })();
-})();'''
-
-wine = None
-info = None
-
-
-def prepare():
-    global info
-    # The page under Wine must not run the app as well: two front ends act on the same events and, for one, both
-    # install each download, which fails. It is sent to a plain file of the app's own origin, where Tauri is still
-    # reachable but nothing else runs. The page's policy would forbid fetching the app's files from there.
-    wine.call('Page.enable', {})
-    wine.call('Page.setBypassCSP', {'enabled': True})
-    wine.call('Page.navigate', {'url': APP + '/favicon.ico'})
-    for _ in range(60):
-        time.sleep(0.5)
-        try:
-            if wine.eval('location.pathname === "/favicon.ico" && document.readyState === "complete" '
-                         '&& !!window.__TAURI_INTERNALS__'):
-                break
-        except Exception:
-            pass
-    else:
-        raise RuntimeError('could not prepare the page under Wine')
-    wine.eval(WINE_SIDE)
-    # Tauri defines some of these as non-enumerable (the path separator among them), which a plain copy drops
-    info = wine.eval('(()=>{const all=o=>o&&typeof o==="object"&&!Array.isArray(o)?'
-                     'Object.fromEntries(Object.getOwnPropertyNames(o).map(k=>[k,all(o[k])])):o;'
-                     'return {plugins:all(window.__TAURI_INTERNALS__.plugins),'
-                     'metadata:all(window.__TAURI_INTERNALS__.metadata),'
-                     'os:all(window.__TAURI_OS_PLUGIN_INTERNALS__)||null}})()')
-    if LOG:
-        print('info', json.dumps(info), flush=True)
-
-
-class Handler(BaseHTTPRequestHandler):
-    protocol_version = 'HTTP/1.1'
-
-    def setup(self):
-        super().setup()
-        self.allowed = from_browser(self.client_address[1], self.server.server_address[1])
-
-    def log_message(self, *a):
-        pass
-
-    def reply(self, status, headers, body):
-        try:
-            self.respond(status, headers, body)
-        except ConnectionError:         # the browser gave up on a connection it had opened in advance
-            self.close_connection = True
-
-    def respond(self, status, headers, body):
-        self.send_response(status)
-        for k, v in headers:
-            if k.lower() not in ('content-length', 'content-encoding', 'transfer-encoding', 'connection',
-                                 'content-security-policy'):
-                self.send_header(k, v)
-        self.send_header('Content-Length', str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def handle_any(self):
-        length = int(self.headers.get('Content-Length') or 0)
-        data = self.rfile.read(length) if length else b''
-        url = urllib.parse.urlsplit(self.path)
-        if not self.allowed:
-            print('refused', self.path[:80], flush=True)
-            return self.reply(403, [], b'')
-        try:
-            if url.hostname == 'tauri.localhost' and url.path == '/__bridge/icon.png':
-                # the window's icon: the logo that comes with this copy of the app
-                with open(os.path.join(APPDIR, 'resources/icons/icon.png'), 'rb') as f:
-                    return self.reply(200, [('Content-Type', 'image/png')], f.read())
-            if url.hostname == 'tauri.localhost' and url.path == '/__bridge/ready':
-                return self.reply(200, [('Content-Type', 'application/json')], json.dumps({'ready': ready.is_set(), 'message': progress_note[0]}).encode())
-            if not ready.is_set() and not url.path.startswith('/__bridge/'):
-                if url.hostname != 'tauri.localhost' or url.path != '/':
-                    return self.reply(503, [], b'')
-                return self.reply(200, [('Content-Type', 'text/html; charset=utf-8'), ('Cache-Control', 'no-store')], SPLASH)
-            if url.hostname == 'tauri.localhost' and url.path == '/__bridge/invoke':
-                req = json.loads(data)
-                if req['cmd'] == 'open_url_in_browser_command':     # Wine has no browser to offer: use Linux's
-                    out = open_link((req.get('args') or {}).get('url'))
-                elif req['cmd'] in PICKERS:
-                    out = choose_files(req['cmd'], req.get('args') or {})
-                elif req['cmd'] in ('export_backup_command', 'save_staged_backup_command'):
-                    out = save_backup(req.get('args') or {}, str(req.get('client')))
-                elif req['cmd'] == 'take_pending_opened_files_command':
-                    out = {'ok': take_files()}
-                else:
-                    out = wine.eval('window.__br.invoke(%s,%s,%s,%s)' % (
-                        json.dumps(req['cmd']), json.dumps(req.get('args') or {}), json.dumps(req.get('opts') or {}),
-                        json.dumps(str(req.get('client')))))
-                if LOG or 'err' in (out or {}):
-                    print('invoke', req['cmd'], 'ERR %s' % out['err'] if 'err' in out else '', flush=True)
-                if LOG and any(w in req['cmd'] for w in ('http', 'download', 'install', 'path', 'dir', 'fs', 'package')):
-                    print('  args', json.dumps(req.get('args'))[:300], '\n  ->', json.dumps(out)[:300], flush=True)
-                return self.reply(200, [('Content-Type', 'application/json')], json.dumps(out).encode())
-            if url.hostname == 'tauri.localhost' and url.path == '/__bridge/events':
-                return self.reply(200, [('Content-Type', 'application/json')],
-                                  json.dumps(wine.eval('window.__br.events(%s)' % json.dumps(url.query[2:])) + announce()).encode())
-            if not (url.hostname or '').endswith('.localhost'):
-                return self.reply(403, [], b'')     # only the app's own origins are relayed
-            wanted = {k: v for k, v in self.headers.items() if k.lower() in ('content-type', 'range', 'accept')}
-            r = wine.eval('window.__br.fetch(%s,%s,%s,%s)' % (
-                json.dumps(self.path), json.dumps(self.command), json.dumps(wanted),
-                json.dumps(base64.b64encode(data).decode() if data else None)))
-            body = base64.b64decode(r['body'])
-            kind = dict(r['headers']).get('content-type', '')
-            if kind.startswith('text/html'):
-                shim = '<link rel="icon" type="image/png" href="/__bridge/icon.png"><script>' + SHIM.replace('__INFO__', json.dumps(info)) + '</script>'
-                body = body.replace(b'<head>', b'<head>' + shim.encode(), 1)
-            if LOG:
-                print(r['status'], self.command, self.path[:120], len(body), flush=True)
-            self.reply(r['status'], r['headers'], body)
-        except Exception as e:
-            print('error', self.path[:120], str(e)[:200], flush=True)
-            self.reply(502, [], str(e).encode())
-
-    do_GET = do_POST = do_PUT = do_HEAD = do_DELETE = do_OPTIONS = handle_any
-
-    def do_CONNECT(self):
-        # HTTPS to the internet (streams, images, the catalogue): a plain tunnel, nothing is looked at
-        if not self.allowed:
-            if LOG:
-                print('refused', self.path[:80], flush=True)
-            return self.reply(403, [], b'')
-        host, _, port = self.path.rpartition(':')
-        try:
-            far = socket.create_connection((host, int(port)), timeout=30)
-        except OSError:
-            return self.reply(502, [], b'')
-        self.send_response(200, 'Connection established')
-        self.end_headers()
-        self.close_connection = True
-        near = self.connection
-        far.settimeout(None)
-
-        def pump(a, b):
-            try:
-                while True:
-                    chunk = a.recv(65536)
-                    if not chunk:
-                        break
-                    b.sendall(chunk)
-            except OSError:
-                pass
-            finally:
-                for s in (a, b):
-                    try:
-                        s.shutdown(socket.SHUT_RDWR)
-                    except OSError:
-                        pass
-
-        t = threading.Thread(target=pump, args=(far, near), daemon=True)
-        t.start()
-        pump(near, far)
-        t.join()
-        far.close()
 
 
 def descendants(root):
@@ -499,24 +199,6 @@ def choose_files(command, args):
     return {'ok': (chosen if several else chosen[0]) if chosen else nothing}
 
 
-def save_backup(args, client):
-    """let the app build the backup, then put it where the person says"""
-    staged = args.get('stagedPath')
-    if not staged:
-        made = wine.eval('window.__br.invoke("stage_backup_share_file_command",{},{},%s)' % json.dumps(client))
-        if 'err' in made:
-            return made
-        staged = made['ok']
-    source = linux_path(staged)
-    title = str(args.get('filterName') or 'JW Library')
-    chosen = dialog(title, '*.jwlibrary', save_as=os.path.basename(source))
-    if not chosen:
-        return {'ok': None}
-    target = chosen[0] if chosen[0].lower().endswith('.jwlibrary') else chosen[0] + '.jwlibrary'
-    shutil.copyfile(source, target)
-    return {'ok': target}
-
-
 ready = threading.Event()       # set once the app under Wine can be talked to
 progress_note = ['']            # what the loading page says meanwhile
 
@@ -590,41 +272,6 @@ def patch_ole32():
     with open(target + '.new', 'wb') as f:
         f.write(dll)
     os.replace(target + '.new', target)
-
-
-def start_engine(again=True):
-    """run the app under Wine and wait for its page"""
-    global CDP
-    stop_engine(None)       # leftovers of a crash
-    if os.path.exists(PORT_FILE):
-        os.remove(PORT_FILE)
-    with open(os.path.join(OWN, 'wine.log'), 'w') as log:       # the last start only, for when one fails
-        engine = subprocess.Popen([WINE, 'jw-library.exe'], cwd=APPDIR, start_new_session=True,
-                                  env=dict(ENV, WINEDEBUG='err+all,fixme-all'), stdin=subprocess.DEVNULL,
-                                  stdout=log, stderr=subprocess.STDOUT)
-    time.sleep(2)
-    quiet([WINE, os.path.join(HERE, 'hide.exe')])
-    for _ in range(45):
-        time.sleep(1)
-        if browser is not None and browser.poll() is not None:
-            return engine               # the window was closed: nothing left to start for
-        if engine.poll() is not None:
-            break
-        try:
-            with open(PORT_FILE) as f:
-                CDP = int(f.readline())
-            if any(p['type'] == 'page' and p['url'].startswith(APP)
-                   for p in json.load(urllib.request.urlopen(f'http://127.0.0.1:{CDP}/json', timeout=5))):
-                time.sleep(1)
-                if engine.poll() is None:
-                    return engine
-        except (OSError, ValueError):
-            pass
-    stop_engine(engine)
-    if again:
-        print('retrying', flush=True)
-        return start_engine(again=False)
-    raise RuntimeError('the app under Wine did not start')
 
 
 def stop_engine(engine):
@@ -763,8 +410,450 @@ def browser_starts(browser_path):
             return False
 
 
+def place_shim():
+    """(re)put our library in the prefix: this also brings an installation made by an earlier version up to date"""
+    if not os.path.isfile(SHIM_DLL):
+        raise RuntimeError('EmbeddedBrowserWebView.dll is missing; run install.py again')
+    os.makedirs(SHIM_HOME, exist_ok=True)
+    target = os.path.join(SHIM_HOME, 'EmbeddedBrowserWebView.dll')
+    shutil.copyfile(SHIM_DLL, target + '.new')
+    os.replace(target + '.new', target)
+
+
+class Engine:
+    """the app under Wine, reached through the stand-in library that calls us"""
+
+    def __init__(self):
+        self.listener = socket.socket()
+        self.listener.bind(('127.0.0.1', 0))
+        self.listener.listen(4)
+        self.secret = secrets.token_hex(24)
+        self.lock, self.next, self.waiting = threading.Lock(), 0, {}
+        self.sock = None
+        self.ready = threading.Event()
+        # by the number of the app's web view: its start-up scripts, its label, and scripts waiting for its window
+        self.init, self.labels, self.queues, self.boxes = {}, {}, {}, threading.Lock()
+        self.lost = lambda: None
+        self.key = ''
+
+    def start(self, abort):
+        stop_engine(None)
+        self.init.clear()
+        self.labels.clear()
+        self.queues.clear()
+        self.ready.clear()
+        env = dict(ENV, JW_SHIM=f'{self.listener.getsockname()[1]}:{self.secret}')
+        with open(os.path.join(OWN, 'wine.log'), 'w') as log:
+            self.process = subprocess.Popen([WINE, 'jw-library.exe'],
+                                            cwd=APPDIR, env=dict(env, WINEDEBUG='err+all,fixme-all'),
+                                            start_new_session=True, stdin=subprocess.DEVNULL, stdout=log,
+                                            stderr=subprocess.STDOUT)
+        time.sleep(1)
+        subprocess.Popen([WINE, os.path.join(HERE, 'hide.exe')], env=ENV, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        self.listener.settimeout(1)
+        end = time.time() + 60
+        while time.time() < end and not abort() and self.process.poll() is None:
+            try:
+                sock, _ = self.listener.accept()
+            except TimeoutError:
+                continue
+            sock.settimeout(10)
+            stream = sock.makefile('rb')
+            if not secrets.compare_digest(stream.readline(128).strip(), self.secret.encode()):
+                sock.close()        # not our library
+                continue
+            sock.settimeout(None)
+            self.sock = sock
+            threading.Thread(target=self._read, args=(stream,), daemon=True).start()
+            if self.ready.wait(60):
+                return
+            break
+        raise RuntimeError('the app under Wine did not start')
+
+    def _read(self, stream):
+        try:
+            while True:
+                kind = stream.read(1)
+                ident, status, alen = struct.unpack('<III', stream.read(12))
+                a = stream.read(alen)
+                blen, = struct.unpack('<I', stream.read(4))
+                body = stream.read(blen)
+                if kind == b'R':
+                    slot = self.waiting.pop(ident, None)
+                    if slot:
+                        slot[1] = (status, a.decode('utf-8', 'replace'), body)
+                        slot[0].set()
+                elif kind == b'S':
+                    self.script(status, a.decode('utf-8', 'replace'))
+                elif kind == b'I':
+                    text = a.decode('utf-8', 'replace')
+                    self.init.setdefault(status, []).append(text)
+                    label = re.search(r'currentWindow: \{ label: "([^"]+)"', text)
+                    if label:
+                        self.labels[status] = label.group(1)
+                    found = re.search(r"__TAURI_INVOKE_KEY__ = JSON\.parse\('(\".*?\")'\)", text)
+                    if found:
+                        self.key = json.loads(found.group(1).replace("\\'", "'"))
+                elif kind == b'N':
+                    if status == 1:
+                        self.ready.set()
+                    else:                   # a further window of the app's: give it one of the browser's
+                        url = urllib.parse.urlsplit(a.decode('utf-8', 'replace'))
+                        address = APP + (url.path or '/') + '?jwview=%d' % status
+                        self.script(1, 'window.open(%s,"jwview%d","popup,width=1000,height=750")'
+                                    % (json.dumps(address), status))
+                elif kind == b'C':
+                    self.labels.pop(status, None)
+                    self.script(status, 'window.close()')
+        except (OSError, struct.error):
+            for slot in list(self.waiting.values()):
+                slot[0].set()
+            self.lost()
+
+    def request(self, method, url, headers, body=b'', timeout=900, view=1):
+        """(status, [(header, value)], body), answered by the app"""
+        slot = [threading.Event(), None]
+        head = ''.join(f'{k}: {v}\n' for k, v in headers if '\n' not in k + v).encode()
+        with self.lock:
+            self.next += 1
+            ident = self.next
+            self.waiting[ident] = slot
+            frame = struct.pack('<II', ident, view)
+            for block in (method.encode(), url.encode(), head, body):
+                frame += struct.pack('<I', len(block)) + block
+            self.sock.sendall(frame)
+        if not slot[0].wait(timeout) or not slot[1]:
+            self.waiting.pop(ident, None)
+            raise TimeoutError('the app under Wine did not answer')
+        status, text, data = slot[1]
+        pairs = [tuple(x.strip() for x in line.split(':', 1)) for line in text.splitlines() if ':' in line]
+        return status, pairs, data
+
+    def emit(self, event):
+        """an event of the app's own, raised from our side"""
+        self.request('POST', 'http://ipc.localhost/plugin%3Aevent%7Cemit',
+                     [('Origin', APP), ('Content-Type', 'application/json'), ('Tauri-Callback', '1'),
+                      ('Tauri-Error', '2'), ('Tauri-Invoke-Key', self.key)],
+                     json.dumps({'event': event, 'payload': None}).encode(), 30)
+
+    # scripts for the browser windows
+    def queue(self, view):
+        with self.boxes:
+            return self.queues.setdefault(view, queue.Queue())
+
+    def script(self, view, text):
+        if LOG:
+            print('script', view, text[:160].replace(chr(10), ' '), flush=True)
+        self.queue(view).put(text)
+
+    def events(self, view):
+        box = self.queue(view)
+        out = []
+        try:
+            out.append(box.get(timeout=5))
+            while not box.empty():
+                out.append(box.get_nowait())
+        except queue.Empty:
+            pass
+        return out
+
+
+class Control:
+    """our own private line to the browser, to do what a web page cannot do to its window (minimize, full screen).
+
+    It is a pair of pipes only the two processes hold; no port is opened.
+    """
+
+    def __init__(self):
+        theirs_in, self.out = os.pipe()     # the browser reads commands on its descriptor 3
+        self.in_, theirs_out = os.pipe()    # and answers on 4
+        self.theirs = (theirs_in, theirs_out)
+        self.lock, self.next, self.buffer = threading.Lock(), 0, b''
+
+    def hand_over(self):
+        """runs in the child, before it becomes the browser"""
+        high = [fcntl.fcntl(fd, fcntl.F_DUPFD, 20) for fd in self.theirs]
+        os.dup2(high[0], 3)
+        os.dup2(high[1], 4)
+
+    def started(self):
+        for fd in self.theirs:
+            os.close(fd)
+
+    def _call(self, method, params, session=None):
+        self.next += 1
+        message = {'id': self.next, 'method': method, 'params': params}
+        if session:
+            message['sessionId'] = session
+        os.write(self.out, json.dumps(message).encode() + b'\0')
+        while True:
+            while b'\0' not in self.buffer:
+                chunk = os.read(self.in_, 65536)
+                if not chunk:
+                    raise OSError('the browser closed')
+                self.buffer += chunk
+            raw, self.buffer = self.buffer.split(b'\0', 1)
+            answer = json.loads(raw)
+            if answer.get('id') == self.next:
+                if 'error' in answer:
+                    raise OSError(answer['error'].get('message'))
+                return answer.get('result', {})
+
+    def window(self, label):
+        """the browser's id and state for the app's window of that name"""
+        for target in self._call('Target.getTargets', {})['targetInfos']:
+            if target['type'] != 'page' or not target['url'].startswith(APP):
+                continue
+            session = self._call('Target.attachToTarget', {'targetId': target['targetId'], 'flatten': True})['sessionId']
+            name = self._call('Runtime.evaluate', {'expression': 'window.__TAURI_INTERNALS__.metadata.currentWindow.label',
+                                                   'returnByValue': True}, session)['result'].get('value')
+            self._call('Target.detachFromTarget', {'sessionId': session})
+            if name == label:
+                found = self._call('Browser.getWindowForTarget', {'targetId': target['targetId']})
+                return found['windowId'], found['bounds'].get('windowState', 'normal')
+        return None, 'normal'
+
+    def act(self, command, label, value):
+        """a window command of the app's; returns what it expects back"""
+        with self.lock:
+            ident, state = self.window(label)
+            if ident is None:
+                return False if command.startswith('is_') else None
+            def set_state(new):
+                self._call('Browser.setWindowBounds', {'windowId': ident, 'bounds': {'windowState': new}})
+            if command == 'is_fullscreen':
+                return state == 'fullscreen'
+            if command == 'is_maximized':
+                return state == 'maximized'
+            if command == 'is_minimized':
+                return state == 'minimized'
+            wanted = {'set_fullscreen': 'fullscreen' if value else 'normal',
+                      'set_simple_fullscreen': 'fullscreen' if value else 'normal',
+                      'minimize': 'minimized', 'unminimize': 'normal', 'maximize': 'maximized', 'unmaximize': 'normal',
+                      'toggle_maximize': 'normal' if state == 'maximized' else 'maximized'}[command]
+            if wanted != state:
+                if state != 'normal' and wanted != 'normal':
+                    set_state('normal')     # the browser only goes between states by way of this one
+                    for _ in range(30):     # and the desktop takes a moment: a request made too soon is lost
+                        time.sleep(0.1)
+                        if self._call('Browser.getWindowBounds', {'windowId': ident})['bounds'].get('windowState') == 'normal':
+                            break
+                    time.sleep(0.4)
+                set_state(wanted)
+            return None
+
+
+WINDOW_COMMANDS = {'set_fullscreen', 'set_simple_fullscreen', 'is_fullscreen', 'minimize', 'unminimize', 'is_minimized',
+                   'maximize', 'unmaximize', 'toggle_maximize', 'is_maximized'}
+control = None
+
+
+# after the app's own scripts: fetch the ones it runs later
+GLUE = r'''(()=>{ if(window.__jwGlue) return; window.__jwGlue=true;
+  const view=__VIEW__;
+  if(view>1){ const real=window.fetch.bind(window);       // the app must know which of its windows is asking
+    window.fetch=(input,init={})=>{ if(String(input.url||input).startsWith('http://ipc.localhost/')){
+        const headers=new Headers(init.headers||{}); headers.set('x-jw-view',view); init={...init,headers} }
+      return real(input,init) };
+    addEventListener('pagehide',()=>navigator.sendBeacon('/__bridge/closed?v='+view)) }
+  window.chrome=window.chrome||{}; window.chrome.webview={postMessage:s=>console.warn('postMessage not relayed',String(s).slice(0,200)),
+    addEventListener(){},removeEventListener(){}};
+  (async()=>{ for(;;){ try{ for(const s of await (await fetch('/__bridge/events?v='+view)).json()){ try{ (0,eval)(s) }catch(e){ console.warn(e) } } }
+    catch(e){ await new Promise(r=>setTimeout(r,1000)) } } })();
+})();'''
+
+engine = None
+IPC_ANSWER = [('Access-Control-Allow-Origin', '*'), ('Access-Control-Expose-Headers', 'Tauri-Response'),
+              ('Content-Type', 'application/json')]
+
+
+def init_js(view):
+    return ('\n;\n'.join(engine.init.get(view, [])) + '\n;\n' + GLUE.replace('__VIEW__', str(view))).encode()
+
+
+def view_of(query, default=1):
+    values = urllib.parse.parse_qs(query)
+    found = values.get('jwview') or values.get('v')
+    return int(found[0]) if found and found[0].isdigit() else default
+
+
+def window_closed(view):
+    """the person closed one of the further windows: tell the app, so that it forgets it too"""
+    label = engine.labels.pop(view, None)
+    if label:
+        engine.request('POST', 'http://ipc.localhost/plugin%3Awindow%7Cdestroy',
+                       [('Origin', APP), ('Content-Type', 'application/json'), ('Tauri-Callback', '1'),
+                        ('Tauri-Error', '2'), ('Tauri-Invoke-Key', engine.key)],
+                       json.dumps({'label': label}).encode(), 30)
+
+
+def save_backup(args, headers):
+    staged = args.get('stagedPath')
+    if not staged:
+        status, pairs, data = engine.request('POST', 'http://ipc.localhost/stage_backup_share_file_command', headers, b'{}')
+        if dict((k.lower(), v) for k, v in pairs).get('tauri-response') != 'ok':
+            return {'err': data.decode('utf-8', 'replace')}
+        staged = json.loads(data)
+    source = linux_path(staged)
+    chosen = dialog(str(args.get('filterName') or 'JW Library'), '*.jwlibrary', save_as=os.path.basename(source))
+    if not chosen:
+        return {'ok': None}
+    target = chosen[0] if chosen[0].lower().endswith('.jwlibrary') else chosen[0] + '.jwlibrary'
+    shutil.copyfile(source, target)
+    return {'ok': target}
+
+
+def handled_here(command, args, headers):
+    """commands that must happen on the Linux side; None if the app should get it"""
+    label = args.get('label') if isinstance(args, dict) else None
+    if command == 'open_url_in_browser_command':
+        return open_link(args.get('url'))
+    if command in PICKERS:
+        return choose_files(command, args)
+    if command in ('export_backup_command', 'save_staged_backup_command'):
+        return save_backup(args, headers)
+    if command == 'take_pending_opened_files_command':
+        return {'ok': take_files()}
+    plugin, _, action = command.partition('|')
+    if plugin == 'plugin:window' and action in WINDOW_COMMANDS:     # the window is the browser's, not Wine's
+        return {'ok': control.act(action, label or 'main', args.get('value'))}
+    return None
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+
+    def setup(self):
+        super().setup()
+        self.allowed = from_browser(self.client_address[1], self.server.server_address[1])
+
+    def log_message(self, *a):
+        pass
+
+    def reply(self, status, headers, body):
+        try:
+            self.respond(status, headers, body)
+        except ConnectionError:         # the browser gave up on a connection it had opened in advance
+            self.close_connection = True
+
+    def respond(self, status, headers, body):
+        self.send_response(status)
+        for k, v in headers:
+            if k.lower() not in ('content-length', 'content-encoding', 'transfer-encoding', 'connection',
+                                 'content-security-policy'):
+                self.send_header(k, v)
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def json(self, value):
+        return self.reply(200, [('Content-Type', 'application/json')], json.dumps(value).encode())
+
+    def handle_any(self):
+        length = int(self.headers.get('Content-Length') or 0)
+        data = self.rfile.read(length) if length else b''
+        url = urllib.parse.urlsplit(self.path)
+        if not self.allowed:
+            print('refused', self.path[:80], flush=True)
+            return self.reply(403, [], b'')
+        if not (url.hostname or '').endswith('.localhost'):
+            return self.reply(403, [], b'')
+        try:
+            if url.hostname == 'tauri.localhost':
+                if url.path == '/__bridge/ready':
+                    return self.json({'ready': ready.is_set(), 'message': progress_note[0]})
+                if url.path == '/__bridge/icon.png':
+                    with open(os.path.join(APPDIR, 'resources/icons/icon.png'), 'rb') as f:
+                        return self.reply(200, [('Content-Type', 'image/png')], f.read())
+                if not ready.is_set():
+                    if url.path != '/':
+                        return self.reply(503, [], b'')
+                    return self.reply(200, [('Content-Type', 'text/html; charset=utf-8'), ('Cache-Control', 'no-store')],
+                                      SPLASH)
+                if url.path == '/__bridge/init.js':
+                    return self.reply(200, [('Content-Type', 'text/javascript'), ('Cache-Control', 'no-store')],
+                                      init_js(view_of(url.query)))
+                if url.path == '/__bridge/events':
+                    return self.json(engine.events(view_of(url.query)))
+                if url.path == '/__bridge/closed':
+                    window_closed(view_of(url.query, 0))
+                    return self.json(True)
+            headers = [(k, v) for k, v in self.headers.items()
+                       if k.lower() in ('origin', 'content-type', 'accept', 'range') or k.lower().startswith('tauri-')]
+            command = urllib.parse.unquote(url.path[1:]) if url.hostname == 'ipc.localhost' else ''
+            asked = self.headers.get('x-jw-view', '')
+            view = int(asked) if asked.isdigit() else 1
+            if command and self.command == 'POST':
+                try:
+                    args = json.loads(data or b'{}')
+                except ValueError:
+                    args = {}
+                out = handled_here(command, args, headers)
+                if out is not None:
+                    ok = 'err' not in out
+                    return self.reply(200, IPC_ANSWER + [('Tauri-Response', 'ok' if ok else 'error')],
+                                      json.dumps(out.get('ok') if ok else out['err']).encode())
+            status, pairs, body = engine.request(self.command, self.path, headers, data, view=view)
+            kind = dict((k.lower(), v) for k, v in pairs)
+            if url.hostname == 'tauri.localhost' and kind.get('content-type', '').startswith('text/html'):
+                extra = (b'<link rel="icon" type="image/png" href="/__bridge/icon.png">'
+                         b'<script src="/__bridge/init.js?v=%d"></script>' % view_of(url.query))
+                body = body.replace(b'<head>', b'<head>' + extra, 1)
+            if LOG:
+                failed = command and kind.get('tauri-response') == 'error'
+                print(status, self.command, (command or self.path)[:100], len(body),
+                      body[:150] if failed else '', flush=True)
+            self.reply(status, pairs, body)
+        except Exception as e:
+            print('error', self.path[:120], str(e)[:200], flush=True)
+            self.reply(502, [], str(e).encode())
+
+    do_GET = do_POST = do_PUT = do_HEAD = do_DELETE = do_OPTIONS = handle_any
+
+    def do_CONNECT(self):
+        # HTTPS to the internet (streams, images, the catalogue): a plain tunnel, nothing is looked at
+        if not self.allowed:
+            if LOG:
+                print('refused', self.path[:80], flush=True)
+            return self.reply(403, [], b'')
+        host, _, port = self.path.rpartition(':')
+        try:
+            far = socket.create_connection((host, int(port)), timeout=30)
+        except OSError:
+            return self.reply(502, [], b'')
+        self.send_response(200, 'Connection established')
+        self.end_headers()
+        self.close_connection = True
+        near = self.connection
+        far.settimeout(None)
+
+        def pump(a, b):
+            try:
+                while True:
+                    chunk = a.recv(65536)
+                    if not chunk:
+                        break
+                    b.sendall(chunk)
+            except OSError:
+                pass
+            finally:
+                for s in (a, b):
+                    try:
+                        s.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+
+        t = threading.Thread(target=pump, args=(far, near), daemon=True)
+        t.start()
+        pump(near, far)
+        t.join()
+        far.close()
+
+
+
 def main():
-    global wine, browser
+    global engine, browser, control
     import updater
     this = sys.modules[__name__]
     mode = next((a for a in sys.argv[1:] if a.startswith('--')), '')
@@ -783,7 +872,6 @@ def main():
     shutil.rmtree(os.path.join(OPEN, 'taken'), ignore_errors=True)
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, lambda *a: sys.exit(0))
-    engine = None
     try:
         done, update = updater.before_start(this, mode)
         if done:
@@ -799,11 +887,14 @@ def main():
         args = [chrome, '--user-data-dir=' + os.path.join(OWN, 'profile'), '--no-first-run',
                 '--no-default-browser-check', '--disable-background-mode', '--disable-popup-blocking', '--disable-features=Translate',
                 '--password-store=basic', f'--proxy-server=http://127.0.0.1:{server.server_address[1]}',
-                '--proxy-bypass-list=<-loopback>;127.0.0.1', f'--app={APP}/']
+                '--proxy-bypass-list=<-loopback>;127.0.0.1', '--remote-debugging-pipe', f'--app={APP}/']
+        control = Control()
         if os.environ.get('JW_CHROME_DEBUG'):      # only for testing: lets local programs drive the window
             args += ['--remote-debugging-port=' + os.environ['JW_CHROME_DEBUG'], '--remote-allow-origins=*']
         with open(os.path.join(OWN, 'browser.log'), 'w') as log:
-            browser = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log)
+            browser = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log,
+                                       preexec_fn=control.hand_over, close_fds=False)    # our files are not inherited
+        control.started()
         opened = time.time()
 
         # the window is already up, showing that it is loading; now the app behind it
@@ -811,27 +902,42 @@ def main():
             updater.apply(this, update, lambda words: progress_note.__setitem__(0, words))
             progress_note[0] = ''
         patch_ole32()
+        place_shim()
+        engine = Engine()
+
+        def start():
+            try:
+                engine.start(lambda: browser.poll() is not None)
+            except RuntimeError:
+                if browser.poll() is not None:
+                    raise
+                engine.start(lambda: browser.poll() is not None)      # one more try
+
         try:
-            engine = start_engine()
+            start()
         except RuntimeError:
+            if browser.poll() is not None:
+                return                      # the window was closed while starting
             if not updater.failed_start(this):
                 raise
-            engine = start_engine()
-        if browser.poll() is None:
-            wine = Wine()
-            prepare()
+            start()
 
         def lost():
             notify('The engine under Wine closed. Open the app again.')
             browser.terminate()
-        if wine:
-            wine.lost = lost
+        engine.lost = lost
         ready.set()
         updater.started(this)
         print('ready', flush=True)
+
+        def inbox():                        # files opened from Linux while the window is up
+            while browser.poll() is None:
+                if announce():
+                    engine.emit('file-opened')
+                time.sleep(1)
+        threading.Thread(target=inbox, daemon=True).start()
         status = browser.wait()
-        if wine:
-            wine.lost = lambda: None
+        engine.lost = lambda: None
         if status and time.time() - opened < 15:      # any browser that dies on arrival
             show_browser_help()
     except Exception as e:
@@ -843,6 +949,7 @@ def main():
         if browser and browser.poll() is None:
             browser.terminate()
         if engine:
+            engine.lost = lambda: None
             stop_engine(engine)
 
 

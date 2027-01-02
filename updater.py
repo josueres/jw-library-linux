@@ -98,7 +98,7 @@ def offer(question, box, yes, no):
 # --- notes and highlights ---------------------------------------------------
 
 def notes_folders(J):
-    data = J.PORT_FILE.split("/EBWebView")[0]
+    data = J.DATA
     return data + '/data/partitions', glob.glob(data + '/data/partitions/*/user-data')
 
 

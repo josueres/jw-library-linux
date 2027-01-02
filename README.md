@@ -8,7 +8,7 @@ Run **JW Library for Windows (version 26)** on Linux: the app's interface in a n
 
 ## Status
 
-Tested on Fedora 45, KDE Plasma (Wayland), Wine 11.23 Staging, Google Chrome, JW Library 26.12.1040.0, WebView2 159.
+Tested on Fedora 45, KDE Plasma (Wayland), Wine 11.23 Staging, Google Chrome, JW Library 26.12.1040.0.
 
 | Works | Does not work / not tested |
 |---|---|
@@ -19,42 +19,34 @@ Tested on Fedora 45, KDE Plasma (Wayland), Wine 11.23 Staging, Google Chrome, JW
 | Exporting and restoring backups, with your desktop's file windows | A real newer app version (there is none yet): updating was **tested by simulating an older one** |
 | "Open in new window", external links | |
 | Opening `.jwpub` files by double-click | |
+| Playing on a second screen, with the controls in the main window | |
 | Updating the app, and going back to the previous version | |
 
 ## How it works
 
-JW Library 26 is a [Tauri](https://tauri.app) app: a web front end (shown on Windows by Microsoft's WebView2) and a native back end written in Rust. Under Wine the back end runs well; drawing the web view is the weak part. So the two halves are split:
+JW Library 26 is a [Tauri](https://tauri.app) app: a web interface (shown on Windows by Microsoft's WebView2) and a back end written in Rust. Under Wine the back end runs well; the web view is the heavy and fragile part. So it is not used at all:
 
 ```
-  Linux                                          Wine (window made invisible)
-  +---------------------------+                  +-----------------------------+
-  | Chrome / Chromium window  |                  | jw-library.exe              |
-  |  - the app's web UI       |                  |  - Rust back end: database, |
-  |  - a small Tauri stand-in |                  |    downloads                |
-  +-------------+-------------+                  |  - WebView2, never seen     |
-                | HTTP proxy                     +--------------+--------------+
-                v                                               ^
-             jwlib.py ------------- DevTools protocol ----------+
+  Linux                                              Wine (window made invisible)
+  +---------------------------+                      +--------------------------------+
+  | Chrome / Chromium window  |                      | jw-library.exe                 |
+  |  - the app's web UI       |                      |  - Rust back end: database,    |
+  +-------------+-------------+                      |    downloads, search           |
+                | HTTP proxy                         |  - our stand-in for WebView2   |
+                v               local connection     |    (shim/, draws nothing)      |
+             jwlib.py <------------------------------+--------------------------------+
 ```
 
-1. `jwlib.py` starts the app under Wine with a DevTools port open on its WebView2, and `hide.exe` makes its window invisible. The page inside Wine is then sent to a static file of the app, where Tauri is still reachable but the interface no longer runs (two running interfaces would each install every download, and fail).
-2. It then starts the browser with `jwlib.py` as its HTTP proxy. Requests for `http://tauri.localhost` are answered with what the page inside Wine fetches; a short script is added to the HTML that provides `window.__TAURI_INTERNALS__`.
-3. Every command the interface sends (`invoke`) is relayed to the real Tauri inside Wine, and events come back the same way. HTTPS traffic (streams, images) is simply tunnelled.
-4. Closing the window ends Wine too.
+1. The app looks for its web view and finds `shim/` instead: a small library that implements the parts of the WebView2 interface the app uses. It draws nothing; it forwards.
+2. The browser uses `jwlib.py` as its proxy. Every request for the app's own addresses is handed to the app, which answers as it would to WebView2. The scripts the app gives its web view (start-up code, events, progress) are run in the browser.
+3. A second window of the app (the second screen) is a real window for it, paired with a browser window.
+4. What only Linux can do is done on Linux: file windows (kdialog or zenity), external links, and minimizing or full screen, asked of the browser over a private pipe.
 
-A few things are handled on the Linux side: external links (`xdg-open`), new windows (browser windows) and opened `.jwpub` files.
+Compared with running WebView2 under Wine, Wine uses about 220 MB of memory instead of 900 MB to 1.4 GB, and the app starts in under two seconds once installed (measured on one computer).
 
-### Workarounds for Wine
+The only workaround left for Wine: the prefix gets a copy of Wine's `ole32.dll` in which `RevokeDragDrop` does nothing, rebuilt from your installed Wine. Your system's Wine is never modified; everything lives in `~/.local/share/jw-library-linux/`.
 
-| Problem | Fix applied by these scripts |
-|---|---|
-| WebView2 crashes at start | `msedgewebview2.exe` alone is told it runs on Windows 7 |
-| The app overrides browser options | The DevTools port is set through the WebView2 policy registry key |
-| Sign-in library crashes the runtime | `oneauth.dll` is renamed to `oneauth.dll.disabled` |
-| Random crash at start in `RevokeDragDrop` (window of another process) | The prefix gets a copy of Wine's `ole32.dll` in which that function does nothing, rebuilt from your installed Wine |
-| A start that still fails | It is retried once |
-
-Your system's Wine is never modified; everything lives in `~/.local/share/jw-library-linux/`.
+A newer JW Library could ask the stand-in for something it does not do yet. "Go back to the previous version" exists for that.
 
 ## Easiest way: the AppImage
 
@@ -65,7 +57,7 @@ chmod +x JW-Library-Linux-x86_64.AppImage
 ./JW-Library-Linux-x86_64.AppImage
 ```
 
-It bundles Wine and Python, so there is nothing else to install. On the first start it downloads JW Library and WebView2 from Microsoft (and Google Chrome from Google if you have no browser it can use), which takes several minutes, and adds a menu entry. **Keep the file where it is**: the menu entry points to it. It needs FUSE, as AppImages usually do.
+It bundles Wine and Python, so there is nothing else to install. On the first start it downloads JW Library from Microsoft (and Google Chrome from Google if you have no browser it can use) and adds a menu entry. **Keep the file where it is**: the menu entry points to it. It needs FUSE, as AppImages usually do.
 
 **Ubuntu: install Google Chrome first.** Ubuntu does not let a Chrome downloaded into your home folder run, so the AppImage asks for it before downloading anything:
 
@@ -100,18 +92,16 @@ You do not need to get the app yourself: the installer:
 
 1. downloads JW Library 26 (about 340 MB) from **Microsoft's own servers**, the same package the Microsoft Store installs ([product 9WZDNCRFJ3B4](https://apps.microsoft.com/detail/9wzdncrfj3b4)). No Microsoft account is needed; see `download.py`,
 2. creates a dedicated Wine prefix,
-3. downloads Microsoft's WebView2 runtime from Microsoft and installs it there,
-4. applies the settings above,
-5. compiles `hide.c`,
-6. adds a "JW Library" menu entry and associates `.jwpub` files.
+3. builds the WebView2 stand-in and the window hider from their sources,
+4. adds a "JW Library" menu entry and associates `.jwpub` files.
 
-Allow some minutes and about 4 GB of free disk space.
+Allow some minutes and about 2 GB of free disk space.
 
 If you already have the package, pass it instead: `python3 install.py FILE.msixbundle` (a `.msix` or an extracted folder also work). The offline installer on jw.org is the older 15.x app, a different kind of program that does **not** work here.
 
 ### 3. Use
 
-Open **JW Library** from your menu; the first start takes about 15 seconds or more. Double-click a `.jwpub` file to install it.
+Open **JW Library** from your menu. Double-click a `.jwpub` file to install it.
 
 ## Updating the app
 
@@ -127,14 +117,18 @@ Right-click the "JW Library" icon for:
 
 - Messages from the launcher are shown as desktop notifications; run `python3 -I ~/.local/share/jw-library-linux/jwlib.py` in a terminal to see them.
 - `~/.local/share/jw-library-linux/wine.log` holds Wine's output from the last start.
-- `JW_BRIDGE_LOG=1` prints every command relayed. The log can contain what you do in the app, so check it before sharing it.
+- `JW_BRIDGE_LOG=1` prints every request relayed. The log can contain what you do in the app, so check it before sharing it.
 - A Wine update can break things. Please include your Wine version in bug reports.
 
 ## Security
 
 - Only the browser started by `jwlib.py` may use its proxy (each connection is checked against that process tree).
-- While the app is open, WebView2 listens on a random local DevTools port. Web pages are refused, but **another program running on your computer could find it and control the app**.
-- `JW_CHROME_DEBUG=<port>` opens the browser window to local programs as well. Use it only for development.
+- The app under Wine connects to `jwlib.py` with a secret made for each start; no DevTools port is opened.
+- `JW_CHROME_DEBUG=<port>` opens the browser window to local programs. Use it only for development.
+
+## Upgrading from 1.x
+
+Replace the AppImage (or run `install.py` again). Your publications and notes stay. The WebView2 runtime installed by earlier versions is no longer used; to free its space you can delete `~/.local/share/jw-library-linux/prefix/drive_c/Program Files (x86)/Microsoft`, but then version 1.x cannot be used on that installation again.
 
 ## Uninstall
 
@@ -146,7 +140,7 @@ rm ~/.local/share/mime/packages/jw-library-linux.xml
 
 ## Cómo usar JW Library en Linux
 
-Con estos scripts se puede usar **JW Library para Windows (versión 26) en Linux**: la interfaz se muestra en una ventana de Chrome y el resto de la app funciona oculto con Wine.
+Con estos scripts se puede usar **JW Library para Windows (versión 26) en Linux**: la interfaz se muestra en una ventana de Chrome y el resto de la app funciona oculto con Wine, sin WebView2.
 
 > **No es un proyecto oficial** y no tiene relación con Watch Tower Bible and Tract Society of Pennsylvania. Este repositorio no incluye la app: el instalador la descarga de los servidores de Microsoft.
 
@@ -169,7 +163,7 @@ chmod +x JW-Library-Linux-x86_64.AppImage
 ./JW-Library-Linux-x86_64.AppImage
 ```
 
-En Fedora no hay que instalar nada más. **En Ubuntu instala antes Google Chrome** (ver los comandos [arriba](#easiest-way-the-appimage)). El primer arranque tarda varios minutos porque descarga la app y sus componentes. **No muevas el archivo** después: el icono del menú apunta a él. Probado en Fedora y, con Chrome instalado, en Ubuntu.
+En Fedora no hay que instalar nada más. **En Ubuntu instala antes Google Chrome** (ver los comandos [arriba](#easiest-way-the-appimage)). El primer arranque tarda unos minutos porque descarga la app. **No muevas el archivo** después: el icono del menú apunta a él. Probado en Fedora y, con Chrome instalado, en Ubuntu.
 
 ### Instalación desde el código
 
@@ -185,10 +179,10 @@ En Fedora no hay que instalar nada más. **En Ubuntu instala antes Google Chrome
    ```
 3. Abre **JW Library** desde el menú de aplicaciones.
 
-Necesitas unos 4 GB libres. Para actualizar la app, haz clic derecho en el icono y elige "Buscar actualizaciones" (ver [Updating the app](#updating-the-app)).
+Necesitas unos 2 GB libres. Para actualizar la app, haz clic derecho en el icono y elige "Buscar actualizaciones" (ver [Updating the app](#updating-the-app)).
 
-Lee también la sección [Security](#security): mientras la app está abierta, otro programa de tu equipo podría llegar a controlarla.
+Lee también la sección [Security](#security).
 
 ## License
 
-[MIT](LICENSE), for the scripts in this repository only. JW Library, Wine and the WebView2 runtime have their own terms.
+[MIT](LICENSE), for the scripts in this repository only. JW Library, Wine, Python and the WebView2 SDK have their own terms.
