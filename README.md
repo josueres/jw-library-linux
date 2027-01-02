@@ -66,7 +66,7 @@ wget https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
 sudo apt install ./google-chrome-stable_current_amd64.deb
 ```
 
-Tested on Fedora 45, and on Ubuntu with Chrome installed (starts and opens). To build the AppImage yourself, run `appimage/build.sh`.
+Tested on Fedora 45, and on Ubuntu with Chrome installed. To build the AppImage yourself, run `appimage/build.sh`.
 
 ## Installation from source
 
