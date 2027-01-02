@@ -250,10 +250,24 @@ class Handler(BaseHTTPRequestHandler):
             print('refused', self.path[:80], flush=True)
             return self.reply(403, [], b'')
         try:
+            if url.hostname == 'tauri.localhost' and url.path == '/__bridge/icon.png':
+                # the window's icon: the logo that comes with this copy of the app
+                with open(os.path.join(APPDIR, 'resources/icons/icon.png'), 'rb') as f:
+                    return self.reply(200, [('Content-Type', 'image/png')], f.read())
+            if url.hostname == 'tauri.localhost' and url.path == '/__bridge/ready':
+                return self.reply(200, [('Content-Type', 'application/json')], json.dumps({'ready': ready.is_set(), 'message': progress_note[0]}).encode())
+            if not ready.is_set() and not url.path.startswith('/__bridge/'):
+                if url.hostname != 'tauri.localhost' or url.path != '/':
+                    return self.reply(503, [], b'')
+                return self.reply(200, [('Content-Type', 'text/html; charset=utf-8'), ('Cache-Control', 'no-store')], SPLASH)
             if url.hostname == 'tauri.localhost' and url.path == '/__bridge/invoke':
                 req = json.loads(data)
                 if req['cmd'] == 'open_url_in_browser_command':     # Wine has no browser to offer: use Linux's
                     out = open_link((req.get('args') or {}).get('url'))
+                elif req['cmd'] in PICKERS:
+                    out = choose_files(req['cmd'], req.get('args') or {})
+                elif req['cmd'] in ('export_backup_command', 'save_staged_backup_command'):
+                    out = save_backup(req.get('args') or {}, str(req.get('client')))
                 elif req['cmd'] == 'take_pending_opened_files_command':
                     out = {'ok': take_files()}
                 else:
@@ -277,7 +291,7 @@ class Handler(BaseHTTPRequestHandler):
             body = base64.b64decode(r['body'])
             kind = dict(r['headers']).get('content-type', '')
             if kind.startswith('text/html'):
-                shim = '<script>' + SHIM.replace('__INFO__', json.dumps(info)) + '</script>'
+                shim = '<link rel="icon" type="image/png" href="/__bridge/icon.png"><script>' + SHIM.replace('__INFO__', json.dumps(info)) + '</script>'
                 body = body.replace(b'<head>', b'<head>' + shim.encode(), 1)
             if LOG:
                 print(r['status'], self.command, self.path[:120], len(body), flush=True)
@@ -423,6 +437,108 @@ def take_files():
     return [batch] if batch else []
 
 
+# The app's own file windows would open under Wine, attached to a hidden window, and die there; the desktop's are
+# shown instead. Titles come from the app, already in its language.
+PICKERS = {     # command: (several files?, patterns, answer for "cancelled")
+    'pick_backup_file_command': (False, '*.jwlibrary', None),
+    'pick_importable_files_command': (True, '*.jwpub *.jwlplaylist *.jwlibrary *.mp4 *.m4v *.mp3 *.jpg *.jpeg *.png', []),
+    'pick_importable_videos_command': (True, '*.mp4 *.m4v', []),
+    'pick_importable_media_command': (False, '*.mp4 *.m4v *.mp3 *.jpg *.jpeg *.png', None),
+}
+
+
+def dialog(title, patterns, several=False, save_as=None):
+    """the desktop's own file window; the chosen paths, or [] if cancelled"""
+    folder = os.path.expanduser('~')
+    try:
+        folder = subprocess.run(['xdg-user-dir', 'DOCUMENTS' if save_as else 'DOWNLOAD'], capture_output=True,
+                                text=True).stdout.strip() or folder
+    except OSError:
+        pass
+    start = os.path.join(folder, save_as) if save_as else folder + os.sep
+    tools = ['kdialog', 'zenity']
+    if 'KDE' not in os.environ.get('XDG_CURRENT_DESKTOP', '').upper():
+        tools.reverse()
+    tool = next((t for t in tools if shutil.which(t)), None)
+    if tool == 'kdialog':
+        command = ['kdialog', '--title', title, '--getsavefilename' if save_as else '--getopenfilename', start,
+                   f'{title} ({patterns})']
+        if several:
+            command += ['--multiple', '--separate-output']
+    elif tool == 'zenity':
+        command = ['zenity', '--file-selection', '--title=' + title, '--filename=' + start,
+                   f'--file-filter={title} | {patterns}']
+        command += ['--save'] if save_as else ['--multiple', '--separator=\n'] if several else []
+    else:
+        notify('Install kdialog or zenity to choose files.')
+        return []
+    done = subprocess.run(command, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    return [line for line in done.stdout.split('\n') if line] if done.returncode == 0 else []
+
+
+def lend(path):
+    """a copy the app may read, and delete when it is done with it"""
+    spot, name = uuid.uuid4().hex, os.path.basename(path)
+    os.makedirs(os.path.join(OPEN, 'taken', spot))
+    shutil.copyfile(path, os.path.join(OPEN, 'taken', spot, name))
+    return {'location': f'C:\\jw-open\\taken\\{spot}\\{name}', 'fileName': name}
+
+
+def linux_path(windows):
+    windows = windows.removeprefix('\\\\?\\')
+    if not windows.upper().startswith('C:\\'):
+        raise ValueError('unexpected path ' + windows)
+    return os.path.join(PREFIX, 'drive_c', *windows[3:].split('\\'))
+
+
+def choose_files(command, args):
+    several, patterns, nothing = PICKERS[command]
+    names = args.get('filterName') or args.get('filterNames') or 'JW Library'
+    title = next(iter(names.values()), 'JW Library') if isinstance(names, dict) else str(names)
+    chosen = [lend(p) for p in dialog(title, patterns, several)]
+    return {'ok': (chosen if several else chosen[0]) if chosen else nothing}
+
+
+def save_backup(args, client):
+    """let the app build the backup, then put it where the person says"""
+    staged = args.get('stagedPath')
+    if not staged:
+        made = wine.eval('window.__br.invoke("stage_backup_share_file_command",{},{},%s)' % json.dumps(client))
+        if 'err' in made:
+            return made
+        staged = made['ok']
+    source = linux_path(staged)
+    title = str(args.get('filterName') or 'JW Library')
+    chosen = dialog(title, '*.jwlibrary', save_as=os.path.basename(source))
+    if not chosen:
+        return {'ok': None}
+    target = chosen[0] if chosen[0].lower().endswith('.jwlibrary') else chosen[0] + '.jwlibrary'
+    shutil.copyfile(source, target)
+    return {'ok': target}
+
+
+ready = threading.Event()       # set once the app under Wine can be talked to
+progress_note = ['']            # what the loading page says meanwhile
+
+SPLASH = r'''<!doctype html><meta charset="utf-8"><title>JW Library</title>
+<link rel="icon" type="image/png" href="/__bridge/icon.png">
+<style>
+ body{margin:0;height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:28px;
+      background:#121212;color:#bbb;font:16px system-ui,sans-serif}
+ img{width:96px;height:96px;border-radius:18px}
+ i{width:34px;height:34px;border:3px solid #333;border-top-color:#8d6bc4;border-radius:50%;animation:turn .9s linear infinite}
+ @keyframes turn{to{transform:rotate(360deg)}}
+</style>
+<img src="/__bridge/icon.png" alt=""><i></i><p id="t"></p>
+<script>
+ document.getElementById('t').textContent = navigator.language.startsWith('es') ? 'Abriendo…' : 'Starting…';
+ (async function wait(){
+   try{ const s=await (await fetch('/__bridge/ready',{cache:'no-store'})).json(); if(s.ready){ location.replace('/'); return }
+        if(s.message) document.getElementById('t').textContent=s.message }catch(e){}
+   setTimeout(wait,500) })();
+</script>'''.encode()
+
+
 def notify(text):
     try:
         subprocess.Popen(['notify-send', '-a', 'JW Library', '-i', 'jw-library-linux', 'JW Library', text])
@@ -490,6 +606,8 @@ def start_engine(again=True):
     quiet([WINE, os.path.join(HERE, 'hide.exe')])
     for _ in range(45):
         time.sleep(1)
+        if browser is not None and browser.poll() is not None:
+            return engine               # the window was closed: nothing left to start for
         if engine.poll() is not None:
             break
         try:
@@ -647,30 +765,34 @@ def browser_starts(browser_path):
 
 def main():
     global wine, browser
+    import updater
+    this = sys.modules[__name__]
+    mode = next((a for a in sys.argv[1:] if a.startswith('--')), '')
+    files = [a for a in sys.argv[1:] if not a.startswith('--')]
     os.makedirs(OWN, mode=0o700, exist_ok=True)
-    stage_files(sys.argv[1:])
+    stage_files(files)
     lock = open(os.path.join(OWN, 'lock'), 'w')
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
-        if not sys.argv[1:]:        # otherwise the open window picks the files up by itself
+        if mode:
+            updater.tell(this, updater.text('Cierra JW Library primero.', 'Close JW Library first.'))
+        elif not files:             # otherwise the open window picks the files up by itself
             notify('Already open.')
         return
     shutil.rmtree(os.path.join(OPEN, 'taken'), ignore_errors=True)
-    notify('Starting… this takes a few seconds.')
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, lambda *a: sys.exit(0))
     engine = None
     try:
+        done, update = updater.before_start(this, mode)
+        if done:
+            return
         chrome = find_browser()
         # only the copy downloaded into our folder is in doubt: find out before starting anything else
         if chrome.startswith(OWN + os.sep) and not browser_starts(chrome):
             show_browser_help()
             return
-        patch_ole32()
-        engine = start_engine()
-        wine = Wine()
-        prepare()
         server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         server.daemon_threads = True
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -684,13 +806,32 @@ def main():
             browser = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log)
         opened = time.time()
 
+        # the window is already up, showing that it is loading; now the app behind it
+        if update:
+            updater.apply(this, update, lambda words: progress_note.__setitem__(0, words))
+            progress_note[0] = ''
+        patch_ole32()
+        try:
+            engine = start_engine()
+        except RuntimeError:
+            if not updater.failed_start(this):
+                raise
+            engine = start_engine()
+        if browser.poll() is None:
+            wine = Wine()
+            prepare()
+
         def lost():
             notify('The engine under Wine closed. Open the app again.')
             browser.terminate()
-        wine.lost = lost
+        if wine:
+            wine.lost = lost
+        ready.set()
+        updater.started(this)
         print('ready', flush=True)
         status = browser.wait()
-        wine.lost = lambda: None
+        if wine:
+            wine.lost = lambda: None
         if status and time.time() - opened < 15:      # any browser that dies on arrival
             show_browser_help()
     except Exception as e:

@@ -52,10 +52,21 @@ def install():
         sys.exit(1)
 
 
+def refresh_menu():
+    """an AppImage replaced by a newer one brings its menu entry up to date"""
+    import install
+    try:
+        install.menu_entry()
+    except Exception as e:
+        print('menu entry:', e, flush=True)
+
+
 if __name__ == '__main__':
     if not os.path.isfile(os.path.join(jwlib.OWN, 'installed')):
         if jwlib.needs_browser_first():             # say so before downloading anything
             jwlib.show_browser_help(before=True)
             sys.exit(1)
         install()
+    else:
+        refresh_menu()
     jwlib.main()

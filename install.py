@@ -144,32 +144,69 @@ def get_chrome():
 def build_helper():
     if os.path.isfile(PREBUILT):
         return
+    for name in ('updater.py', 'download.py', 'install.py'):        # what updating later needs
+        shutil.copy(os.path.join(HERE, name), os.path.join(jwlib.OWN, name))
     step('Building the helper that keeps the Wine window out of sight')
     subprocess.run(['x86_64-w64-mingw32-gcc', '-O2', '-mwindows', '-o', os.path.join(jwlib.OWN, 'hide.exe'),
                     os.path.join(HERE, 'hide.c')], check=True)
     shutil.copy(os.path.join(HERE, 'jwlib.py'), os.path.join(jwlib.OWN, 'jwlib.py'))
 
 
+def ours(entry):
+    try:
+        with open(entry) as f:
+            content = f.read()
+    except OSError:
+        return False
+    # the second test recognizes entries written by earlier versions
+    return 'X-JWLibraryLinux=true' in content or 'JW-Library-Linux' in content or 'jw-library-linux/jwlib.py' in content
+
+
 def menu_entry():
     step('Adding the menu entry and the .jwpub file type')
-    icons = os.path.join(DATA_HOME, 'icons/hicolor/150x150/apps')
-    logo = os.path.join(jwlib.APPDIR, 'src-tauri/icons/Square150x150Logo.png')
+    # named by its full path: desktops do not all pick up a new name in the icon folders
+    icon = os.path.join(jwlib.OWN, 'icon.png')
+    logo = os.path.join(jwlib.APPDIR, 'resources/icons/icon.png')
     if os.path.isfile(logo):        # taken from your own copy of the app
-        os.makedirs(icons, exist_ok=True)
-        shutil.copy(logo, os.path.join(icons, 'jw-library-linux.png'))
+        shutil.copy(logo, icon)
     apps = os.path.join(DATA_HOME, 'applications')
     os.makedirs(apps, exist_ok=True)
-    with open(os.path.join(apps, DESKTOP), 'w') as f:
+    # A menu entry for JW Library that this did not make is left alone. The window is matched to that file name,
+    # so ours goes under another one, marked to tell them apart.
+    target = os.path.join(apps, DESKTOP)
+    name = 'JW Library'
+    if os.path.exists(target) and not ours(target):
+        print('    There is already a "JW Library" menu entry; it is kept, and this one is added beside it.')
+        target, name = os.path.join(apps, 'jw-library-linux.desktop'), 'JW Library (Linux launcher)'
+    taken = os.path.basename(target) != DESKTOP
+    with open(target, 'w') as f:
         command = f'"{APPIMAGE}"' if APPIMAGE else f'python3 -I "{os.path.join(jwlib.OWN, "jwlib.py")}"'
         f.write(f'''[Desktop Entry]
 Type=Application
-Name=JW Library
+Name={name}
 Exec={command} %F
-Icon=jw-library-linux
+Icon={icon}
 Categories=Education;
 Terminal=false
 StartupWMClass=chrome-tauri.localhost__-Default
 MimeType=application/x-jwpub;
+X-JWLibraryLinux=true
+Actions=update;rollback;remove;
+
+[Desktop Action update]
+Name=Check for updates
+Name[es]=Buscar actualizaciones
+Exec={command} --check-updates
+
+[Desktop Action rollback]
+Name=Go back to the previous version
+Name[es]=Volver a la versión anterior
+Exec={command} --rollback
+
+[Desktop Action remove]
+Name=Delete the previous version
+Name[es]=Borrar la versión anterior
+Exec={command} --remove-previous
 ''')
     mime = os.path.join(DATA_HOME, 'mime/packages')
     os.makedirs(mime, exist_ok=True)
@@ -183,7 +220,7 @@ MimeType=application/x-jwpub;
 </mime-info>
 ''')
     for command in (['update-mime-database', os.path.dirname(mime)],
-                    ['xdg-mime', 'default', DESKTOP, 'application/x-jwpub'], ['kbuildsycoca6'],
+                    *([] if taken else [['xdg-mime', 'default', DESKTOP, 'application/x-jwpub']]), ['kbuildsycoca6'],
                     ['update-desktop-database', apps]):
         if shutil.which(command[0]):
             subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

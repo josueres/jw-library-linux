@@ -24,7 +24,7 @@ mkdir -p "$dir/wine" "$dir/app"
 tar -xf "$dl/$wine_file" -C "$dir/wine" --strip-components=1
 tar -xf "$dl/$python_file" -C "$dir"                               # unpacks to python/
 rm -rf "$dir/wine/include" "$dir/wine/share/man"
-cp "$repo"/{jwlib.py,install.py,download.py,hide.c,LICENSE} "$repo/appimage/run.py" "$dir/app/"
+cp "$repo"/{jwlib.py,install.py,download.py,updater.py,hide.c,LICENSE} "$repo/appimage/run.py" "$dir/app/"
 x86_64-w64-mingw32-gcc -O2 -s -mwindows -o "$dir/app/hide.exe" "$repo/hide.c"
 cp "$repo/appimage/THIRD-PARTY.md" "$dir/"
 install -m755 "$repo/appimage/AppRun" "$dir/AppRun"

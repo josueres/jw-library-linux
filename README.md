@@ -14,10 +14,12 @@ Tested on Fedora 45, KDE Plasma (Wayland), Wine 11.23 Staging, Google Chrome, JW
 |---|---|
 | Reading, Bible, search | Connection-status detection (fails; downloads still work) |
 | Audio and video, streamed and downloaded | Choosing another download folder (Windows "libraries" are missing) |
-| Downloading publications and videos | Exporting and restoring backups: **not tested** |
-| Notes | Dragging files onto the window |
-| "Open in new window", external links | Automatic app updates |
-| Opening `.jwpub` files by double-click | Other distributions, desktops and Chromium: **not tested** |
+| Downloading publications and videos | Dragging files onto the window |
+| Notes | Other distributions, desktops and Chromium: **not tested** |
+| Exporting and restoring backups, with your desktop's file windows | A real newer app version (there is none yet): updating was **tested by simulating an older one** |
+| "Open in new window", external links | |
+| Opening `.jwpub` files by double-click | |
+| Updating the app, and going back to the previous version | |
 
 ## How it works
 
@@ -113,11 +115,13 @@ Open **JW Library** from your menu; the first start takes about 15 seconds or mo
 
 ## Updating the app
 
-Run `python3 install.py` again: it downloads the newest version. Your data stays in the prefix. Back up first:
+Once a day the launcher asks Microsoft whether there is a newer JW Library. If there is, the next time you open the app it asks whether to update, with a ticked box to back up your notes and highlights first. Publications, notes and highlights are not touched by an update; only the program is replaced.
 
-```
-~/.local/share/jw-library-linux/prefix/drive_c/users/$USER/AppData/Local/org.jw.jwlibrary
-```
+Right-click the "JW Library" icon for:
+
+- **Check for updates**
+- **Go back to the previous version** (also offered if a new version does not open; you choose whether to keep your current notes or restore the backup)
+- **Delete the previous version** (you are also asked once, a week after an update)
 
 ## Troubleshooting
 
@@ -138,7 +142,6 @@ Run `python3 install.py` again: it downloads the newest version. Your data stays
 rm -rf ~/.local/share/jw-library-linux          # this also deletes your notes and downloads
 rm ~/.local/share/applications/chrome-tauri.localhost__-Default.desktop
 rm ~/.local/share/mime/packages/jw-library-linux.xml
-rm -f ~/.local/share/icons/hicolor/150x150/apps/jw-library-linux.png
 ```
 
 ## Cómo usar JW Library en Linux
@@ -151,7 +154,11 @@ Con estos scripts se puede usar **JW Library para Windows (versión 26) en Linux
 
 **Funciona:** lectura, Biblia y búsqueda; audio y video (en streaming y descargados); descarga de publicaciones y videos; notas; abrir archivos `.jwpub` con doble clic.
 
-**Sin probar:** exportar y restaurar copias de seguridad, y otras distribuciones.
+**Copias de seguridad:** exportar y restaurar funcionan, con las ventanas de archivos de tu escritorio.
+
+**Actualizaciones:** la app avisa cuando hay versión nueva y permite volver a la anterior (probado simulando una versión vieja).
+
+**Sin probar:** otras distribuciones.
 
 ### La forma más fácil: el AppImage
 
@@ -178,7 +185,7 @@ En Fedora no hay que instalar nada más. **En Ubuntu instala antes Google Chrome
    ```
 3. Abre **JW Library** desde el menú de aplicaciones.
 
-Necesitas unos 4 GB libres. Para actualizar la app, vuelve a ejecutar `python3 install.py`; antes haz una copia de la carpeta de datos (ver [Updating the app](#updating-the-app)).
+Necesitas unos 4 GB libres. Para actualizar la app, haz clic derecho en el icono y elige "Buscar actualizaciones" (ver [Updating the app](#updating-the-app)).
 
 Lee también la sección [Security](#security): mientras la app está abierta, otro programa de tu equipo podría llegar a controlarla.
 

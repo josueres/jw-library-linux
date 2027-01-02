@@ -200,9 +200,15 @@ def fetch(url, target, package):
     os.replace(target + '.part', target)
 
 
+def latest(ticket='<User/>'):
+    """(version, package) of the newest one, without downloading it"""
+    package = newest_package(category(), ticket)
+    return tuple(int(n) for n in package['name'].split('_')[1].split('.')), package
+
+
 def download(folder, ticket='<User/>'):
     """download the newest package into folder and return its path"""
-    package = newest_package(category(), ticket)
+    package = latest(ticket)[1]
     os.makedirs(folder, exist_ok=True)
     target = os.path.join(folder, package['name'])
     print('==> Downloading', package['name'], flush=True)
